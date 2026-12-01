@@ -431,4 +431,27 @@ describe('decorateServiceJob', () => {
     expect(d).to.not.have.property('userData')
     expect(JSON.stringify(d)).to.not.contain('secret')
   })
+
+  it('passes requestedHostPorts through while endpoints carry the resolved ports', () => {
+    const endpoints = [
+      { containerPort: 8080, hostPort: 30005, url: 'http://node.example:30005' }
+    ]
+    const d = decorateServiceJob(
+      job({
+        endpoints,
+        // Only the PINNED ports appear here, keyed by containerPort (string).
+        requestedHostPorts: { '8080': 30005 }
+      } as never)
+    )
+    expect(d.requestedHostPorts).to.deep.equal({ '8080': 30005 })
+    // The resolved host ports still live in endpoints.
+    expect(d.endpoints).to.deep.equal(endpoints)
+  })
+
+  it('round-trips metadata (restart now populates it)', () => {
+    const d = decorateServiceJob(
+      job({ metadata: { tier: 'gold', replicas: 2 } } as never)
+    )
+    expect(d.metadata).to.deep.equal({ tier: 'gold', replicas: 2 })
+  })
 })

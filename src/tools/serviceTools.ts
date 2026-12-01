@@ -366,6 +366,19 @@ function describeServiceEnv(
     hasAccessRestrictions: Boolean(
       env.access?.addresses?.length || env.access?.accessLists
     ),
+    // Service-on-Demand port-discovery block — stamped identically on every env of a daemon that
+    // has it configured. Absent on older nodes / daemons with no Service-on-Demand config; keep it
+    // optional so those envs stay clean and port-pinning is never presented as required.
+    ...(env.serviceOnDemand
+      ? {
+          serviceOnDemand: {
+            nodeHost: env.serviceOnDemand.nodeHost,
+            hostPortRange: env.serviceOnDemand.hostPortRange,
+            usedHostPorts: env.serviceOnDemand.usedHostPorts,
+            maxPortsPerService: env.serviceOnDemand.maxPortsPerService
+          }
+        }
+      : {}),
     ...(opts.requirements?.length
       ? {
           requestedFits: shortfall === null,
@@ -445,7 +458,13 @@ ${SERVICE_OVERVIEW_POINTER}`,
             'is authoritative; see the advisory note in the tool description. Service billing ' +
             'floors at env.minServiceDuration and duration is capped at env.maxServiceDuration ' +
             '(both advertised above when present); a lower serviceOnDemand.maxDurationSeconds ' +
-            'node-config cap (default 86400s) may still apply and is NOT advertised here.'
+            'node-config cap (default 86400s) may still apply and is NOT advertised here. ' +
+            'When env.serviceOnDemand is present you may PIN a host port by passing ' +
+            'serviceStart/serviceRestart `ports: [{ containerPort, hostPort }]` with a hostPort ' +
+            'inside hostPortRange and NOT in usedHostPorts, up to maxPortsPerService entries. That ' +
+            'snapshot is best-effort (a port can be taken between read and start) — the node ' +
+            'reservation is the authoritative, charge-safe guarantee. Pinning is optional: omit ' +
+            'hostPort (or ports entirely) to let the node auto-allocate.'
         })
       } catch (error) {
         return errorPayload(stringifyError(error))
@@ -813,7 +832,10 @@ ${P2P_AUTH_SIGNING_POINTER}
             'Provide at most one of `tag`, `checksum`, `dockerfile` — they are mutually exclusive image modes.'
           )
         }
-        const lowPorts = (args.exposedPorts ?? []).filter((p) => p < 1024)
+        const lowPorts = [
+          ...(args.exposedPorts ?? []),
+          ...(args.ports ?? []).map((p) => p.containerPort)
+        ].filter((p) => p < 1024)
         if (lowPorts.length) {
           return errorPayload(
             `In-container port(s) ${lowPorts.join(', ')} are below 1024. The container runs with ` +
@@ -834,6 +856,35 @@ ${P2P_AUTH_SIGNING_POINTER}
             `Environment "${env.id}" sets features.services = false — SERVICE_START will return 403. ` +
               `Use findServiceEnvironments to pick a service-capable env.`
           )
+        }
+        // Advisory port checks — only when the env advertises a serviceOnDemand block. Older nodes
+        // omit it, and its absence must NOT block a start (the node stays the authoritative validator).
+        if (args.ports?.length && env.serviceOnDemand) {
+          const { maxPortsPerService, hostPortRange } = env.serviceOnDemand
+          if (
+            maxPortsPerService !== undefined &&
+            args.ports.length > maxPortsPerService
+          ) {
+            return errorPayload(
+              `Requested ${args.ports.length} ports but env "${env.id}" allows at most ` +
+                `${maxPortsPerService} per service (serviceOnDemand.maxPortsPerService) — SERVICE_START ` +
+                `would 400. Reduce the number of ports entries.`
+            )
+          }
+          if (hostPortRange) {
+            const [lo, hi] = hostPortRange
+            const outOfRange = args.ports
+              .filter((p) => p.hostPort !== undefined)
+              .map((p) => p.hostPort as number)
+              .filter((hp) => hp < lo || hp > hi)
+            if (outOfRange.length) {
+              return errorPayload(
+                `Pinned host port(s) ${outOfRange.join(', ')} are outside env "${env.id}" ` +
+                  `hostPortRange [${lo}, ${hi}] (serviceOnDemand.hostPortRange) — SERVICE_START would 400. ` +
+                  `Pick a free port in range, or omit hostPort to let the node auto-allocate.`
+              )
+            }
+          }
         }
         if (
           env.maxServiceDuration !== undefined &&
@@ -883,6 +934,10 @@ ${P2P_AUTH_SIGNING_POINTER}
             ? { additionalDockerFiles: args.additionalDockerFiles }
             : {}),
           ...(args.exposedPorts ? { exposedPorts: args.exposedPorts } : {}),
+          // `ports` is sent ALONGSIDE the legacy `exposedPorts`; the node lets `ports` supersede
+          // `exposedPorts` when both are present (PR #2222 contract).
+          ...(args.ports ? { ports: args.ports } : {}),
+          ...(args.metadata ? { metadata: args.metadata } : {}),
           ...(args.dockerCmd ? { dockerCmd: args.dockerCmd } : {}),
           ...(args.dockerEntrypoint ? { dockerEntrypoint: args.dockerEntrypoint } : {}),
           ...(args.userData ? { userData: args.userData } : {}),
@@ -1252,23 +1307,49 @@ ${P2P_AUTH_SIGNING_POINTER}`,
             'Provide at most one of `tag`, `checksum`, `dockerfile` — mutually exclusive image modes.'
           )
         }
+        // Same container-port floor as serviceStart. Restart has no `environment` arg, so the
+        // serviceOnDemand range/freeness advisory is left to the node here (the < 1024 floor is
+        // the pragmatic parity; the node stays the authoritative validator for range/freeness).
+        const lowPorts = (args.ports ?? [])
+          .map((p) => p.containerPort)
+          .filter((p) => p < 1024)
+        if (lowPorts.length) {
+          return errorPayload(
+            `In-container port(s) ${lowPorts.join(', ')} are below 1024. The container runs with ` +
+              `CapDrop ALL (no NET_BIND_SERVICE) and cannot bind them — the service would restart ` +
+              `and be charged for, then fail to serve. Reconfigure the app to listen on a port ≥ 1024.`
+          )
+        }
 
         const userDataCheck = parseUserData(args.userData)
-        const params: ServiceRestartParams | undefined = respec
+        // RESPEC is decided ONLY by the image/spec set above. `ports` and `metadata` are
+        // independent of REUSE/RESPEC (PR #2222 contract): each replaces-when-supplied and must
+        // NOT force RESPEC. Build the respec body first, then attach the independent fields.
+        const params: ServiceRestartParams = respec
           ? (Object.fromEntries(
               Object.entries(containerParams).filter(([, v]) => v !== undefined)
             ) as ServiceRestartParams)
-          : undefined
+          : {}
+        // Tri-state: an explicit `[]` is forwarded (replace-with-none), an omitted value is not.
+        if (args.ports !== undefined) params.ports = args.ports
+        if (args.metadata !== undefined) params.metadata = args.metadata
 
+        // A pure port/metadata change (REUSE + ports/metadata) must still send a params object, so
+        // pass `params` whenever it is non-empty; a bare bounce (empty object) stays a true no-arg REUSE.
+        const hasBody = Object.keys(params).length > 0
         const result = await nodeClient.serviceRestart(
           node,
           auth,
           args.serviceId,
           timeoutMs(args.timeout),
-          params
+          hasBody ? params : undefined
         )
         return commandResultPayload('serviceRestart', {
+          // mode reflects ONLY the image/spec decision — a REUSE restart that changes ports/metadata
+          // is still REUSE (both fields are independent of RESPEC).
           mode: respec ? 'RESPEC' : 'REUSE',
+          portsChanged: args.ports !== undefined,
+          metadataChanged: args.metadata !== undefined,
           services: (result ?? []).map(decorateServiceJob),
           userDataKeys: describeUserDataKeys(args.userData),
           ...(userDataCheck.warnings.length

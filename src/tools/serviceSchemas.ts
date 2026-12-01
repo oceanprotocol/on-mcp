@@ -191,6 +191,38 @@ export const serviceContainerSpecSchema = {
     .optional()
     .describe(
       'Plain JSON object of container env vars; ECIES-encrypted to the node before sending. Values transit the chat/LLM — see the userData guide. Never pass a pre-encrypted string.'
+    ),
+  ports: z
+    .array(
+      z.object({
+        containerPort: z
+          .number()
+          .int()
+          .min(1)
+          .max(65535)
+          .describe(
+            'In-container port to publish. **Must be ≥ 1024** (container drops all caps, no NET_BIND_SERVICE).'
+          ),
+        hostPort: z
+          .number()
+          .int()
+          .min(1)
+          .max(65535)
+          .optional()
+          .describe(
+            'Pin this specific host port. Omit = node auto-allocates from the env hostPortRange. Must fall inside env.serviceOnDemand.hostPortRange and be free, or the node rejects the command.'
+          )
+      })
+    )
+    .optional()
+    .describe(
+      'Exposed ports, optionally pinning a host port per entry. On serviceStart this SUPERSEDES the legacy `exposedPorts` when both are sent. On serviceRestart only `ports` is read (never `exposedPorts`); it is independent of REUSE/RESPEC (like metadata) — omit = keep current ports, `[]` = replace-with-none. Discover free host ports via findServiceEnvironments → env.serviceOnDemand (hostPortRange minus usedHostPorts), max maxPortsPerService entries.'
+    ),
+  metadata: z
+    .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+    .optional()
+    .describe(
+      'Free-form job labels (`ComputeJobMetadata` = string/number/boolean values). NOT encrypted (unlike userData) — never put secrets here. On serviceRestart it REPLACES the stored metadata when supplied and is independent of REUSE/RESPEC (does not force RESPEC); omit = keep current. Surfaced back on the ServiceJob.'
     )
 }
 
