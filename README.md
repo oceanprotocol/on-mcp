@@ -34,7 +34,7 @@ The server name reported to clients is `ocean-mcp` (see `src/server/createServer
 
 ## Requirements
 
-- **Node.js 22** (see `.nvmrc`).
+- **Node.js 26.13.1** (see `.nvmrc`).
 - Network access for libp2p bootstrap and peer connections.
 - A **private key** for signing where the protocol requires it. If `PRIVATE_KEY` is unset, the server generates an **ephemeral** key and logs a warning—fine for experiments, not for production identities.
 

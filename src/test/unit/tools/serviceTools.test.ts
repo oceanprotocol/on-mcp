@@ -522,6 +522,148 @@ describe('registerServiceTools', () => {
       const sent = start.firstCallArgs()[2] as Record<string, unknown>
       expect(sent.metadata).to.deep.equal({ env: 'staging', replicas: 2, pinned: true })
     })
+
+    it('rejects more than 64 ports entries before any node call', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const ports = Array.from({ length: 65 }, (_, i) => ({ containerPort: 2000 + i }))
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports,
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Too many ports')
+      expect(start.called).to.equal(false)
+    })
+
+    it('accepts exactly 64 ports entries (boundary)', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const ports = Array.from({ length: 64 }, (_, i) => ({ containerPort: 2000 + i }))
+      await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports,
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(start.called).to.equal(true)
+    })
+
+    it('rejects a duplicate containerPort', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [{ containerPort: 8080 }, { containerPort: 8080, hostPort: 30001 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Duplicate containerPort')
+      expect(start.called).to.equal(false)
+    })
+
+    it('rejects a duplicate pinned hostPort but allows multiple auto-allocated entries', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const dup = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [
+          { containerPort: 8080, hostPort: 30001 },
+          { containerPort: 8081, hostPort: 30001 }
+        ],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(dup.isError).to.equal(true)
+      expect(dup.content[0].text).to.contain('Duplicate pinned hostPort')
+      expect(start.called).to.equal(false)
+
+      // Two entries WITHOUT hostPort are not a conflict — both auto-allocate.
+      const okClient = new NodeClient()
+      stub(okClient, 'getComputeEnvironments', resolves([env()]))
+      const okStart = stub(okClient, 'serviceStart', resolves(startedJob))
+      await registerAndCollect(okClient).get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [{ containerPort: 8080 }, { containerPort: 8081 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(okStart.called).to.equal(true)
+    })
+
+    it('ignores a low exposedPorts value when `ports` is supplied (ports supersedes)', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      // exposedPorts:[80] would be rejected on its own, but `ports` supersedes it on the node, so
+      // the start must proceed and only the `ports` containerPorts are floor-checked.
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        exposedPorts: [80],
+        ports: [{ containerPort: 8080 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.not.equal(true)
+      expect(start.called).to.equal(true)
+    })
+
+    it('still rejects a low containerPort in `ports` even when exposedPorts is high', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        exposedPorts: [8080],
+        ports: [{ containerPort: 80 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('below 1024')
+      expect(start.called).to.equal(false)
+    })
   })
 
   describe('serviceRestart ports & metadata', () => {
@@ -665,6 +807,55 @@ describe('registerServiceTools', () => {
       })
       const body = parse(result) as { result: { mode: string } }
       expect(body.result.mode).to.equal('RESPEC')
+    })
+
+    it('rejects a duplicate containerPort before any node call', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        ports: [{ containerPort: 8080 }, { containerPort: 8080 }]
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Duplicate containerPort')
+      expect(restart.called).to.equal(false)
+    })
+
+    it('rejects a duplicate pinned hostPort before any node call', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        ports: [
+          { containerPort: 8080, hostPort: 30005 },
+          { containerPort: 8081, hostPort: 30005 }
+        ]
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Duplicate pinned hostPort')
+      expect(restart.called).to.equal(false)
+    })
+
+    it('rejects more than 64 ports entries before any node call', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart')
+      const handlers = registerAndCollect(nodeClient)
+      const ports = Array.from({ length: 65 }, (_, i) => ({ containerPort: 2000 + i }))
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        ports
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Too many ports')
+      expect(restart.called).to.equal(false)
     })
   })
 

@@ -79,7 +79,9 @@ export const SERVICE_POLLING_GUIDE = `## After starting: poll to Running — do 
 | 70 Stopped · 75 Expired | end states | stop polling |
 | 12 Image pull FAILED · 14 Image build FAILED · 15 Image VULNERABLE · 99 Error | terminal failure | stop and report the reason |
 
-\`Error (99)\` and the two end states differ in money terms: an \`Error\` service still **holds its reservation** and can be restarted; only \`Expired (75)\` releases it.`
+\`Error (99)\` and the two end states differ in money terms: an \`Error\` service still **holds its reservation** and can be restarted; only \`Expired (75)\` releases it.
+
+**Ports and charging.** A \`ports\` request that is invalid *locally* — an in-container port \`< 1024\`, a duplicate \`containerPort\`, a duplicate pinned \`hostPort\`, more than the local cap, or (when the env advertised \`serviceOnDemand\`) a pinned \`hostPort\` outside \`hostPortRange\` / more than \`maxPortsPerService\` — is rejected **before any node call**, so **nothing is locked or charged**. Past that, the node is authoritative: a pinned \`hostPort\` that passes the local checks but **loses the read→start race** (claimed by another service in between) is the node's to resolve, and because host-port allocation happens **after** the payment is claimed, such a service can fail (→ \`Error (99)\`) **after it was charged**. Prefer **auto-allocation** (omit \`hostPort\`) when charge-safety matters.`
 
 export const SERVICE_PAYMENT_GUIDE = `## Paying for a service — there is no server-side quote
 1. **findServiceEnvironments** → pick an env advertised as service-capable that has a fee schedule for your \`(chainId, token)\` and free capacity.
@@ -112,7 +114,11 @@ A lone new \`dockerCmd\` or \`userData\` is therefore rejected by the node with 
 \`\`\`
 Read the current spec off \`serviceStatus\` first (it returns \`image\`/\`tag\`/\`dockerCmd\`/\`dockerEntrypoint\` — but **never** \`userData\`, which the node always strips, so you must re-supply every key you want the container to keep).
 
-Restart is **free** (no new escrow lock) but needs a **claimed** start payment: a service whose start payment was never claimed cannot be restarted — start a new one. An \`Expired (75)\` service cannot be restarted either.`
+Restart is **free** (no new escrow lock) but needs a **claimed** start payment: a service whose start payment was never claimed cannot be restarted — start a new one. An \`Expired (75)\` service cannot be restarted either.
+
+**\`ports\` and \`metadata\` are independent of REUSE/RESPEC** (they do **not** count toward the RESPEC decision above). Supplying either **replaces** that field, omitting it keeps the current value, and an explicit \`ports: []\` clears the ports. A restart that changes only \`ports\`/\`metadata\` stays a **REUSE** (no container rebuild, \`image\` not required).
+
+**A locally-rejected restart leaves the running service untouched.** If the request fails this tool's own checks — a RESPEC missing \`image\`, two image modes, or an invalid \`ports\` array (below 1024, duplicate \`containerPort\`, duplicate pinned \`hostPort\`, over the local cap) — **nothing is sent to the node**, so the current service keeps running unchanged. Only once the node accepts the restart does it go to \`Restarting (45)\`; from there poll \`serviceStatus\` as usual.`
 
 export const SERVICE_USERDATA_GUIDE = `## userData — plaintext in, keys only out
 Pass \`userData\` as a **plain JSON object** of env-var name → value. ocean.js ECIES-encrypts it to the node's public key before it leaves this server; **never** pass a pre-encrypted string.

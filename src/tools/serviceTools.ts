@@ -88,8 +88,58 @@ const COMFY_MCP_NOTE =
 const DEFAULT_LOG_SINCE = '5m'
 const DEFAULT_LOG_MAX_BYTES = 256 * 1024
 
+/** Local cap on exposed-port entries. When the env advertises serviceOnDemand.maxPortsPerService
+ * that node value is the authoritative limit (checked separately); this is a fast-fail bound for
+ * when it is absent, and guards against an absurd array before any node call. */
+const MAX_PORTS_PER_REQUEST = 64
+
 function errorPayload(message: string) {
   return { ...textContent(message), isError: true as const }
+}
+
+/** Values that appear more than once in `nums`, each reported once, in first-seen order. */
+function duplicateValues(nums: number[]): number[] {
+  const seen = new Set<number>()
+  const dupes = new Set<number>()
+  for (const n of nums) {
+    if (seen.has(n)) dupes.add(n)
+    else seen.add(n)
+  }
+  return [...dupes]
+}
+
+/**
+ * Local, pre-node validation of the `ports` array shared by serviceStart/serviceRestart: a sane
+ * entry-count cap, plus duplicate containerPort / duplicate pinned hostPort rejection. Returns a
+ * human error string, or null when the array is absent/empty/valid. The `< 1024` floor is checked
+ * separately by each caller (serviceStart honours the ports-supersedes-exposedPorts precedence).
+ * The node stays the authoritative validator for range/freeness; this only fast-fails obvious,
+ * self-contained conflicts before anything is charged.
+ */
+function portsRequestError(
+  ports: { containerPort: number; hostPort?: number }[] | undefined
+): string | null {
+  if (!ports?.length) return null
+  if (ports.length > MAX_PORTS_PER_REQUEST) {
+    return (
+      `Too many ports entries: ${ports.length} (local cap ${MAX_PORTS_PER_REQUEST}). An env's ` +
+      `serviceOnDemand.maxPortsPerService is the authoritative limit — reduce the number of entries.`
+    )
+  }
+  const dupContainer = duplicateValues(ports.map((p) => p.containerPort))
+  if (dupContainer.length) {
+    return `Duplicate containerPort(s) ${dupContainer.join(', ')} — each exposed in-container port must appear only once.`
+  }
+  const dupHost = duplicateValues(
+    ports.filter((p) => p.hostPort !== undefined).map((p) => p.hostPort as number)
+  )
+  if (dupHost.length) {
+    return (
+      `Duplicate pinned hostPort(s) ${dupHost.join(', ')} — two containers cannot pin the same host ` +
+      `port. Omit hostPort to let the node auto-allocate.`
+    )
+  }
+  return null
 }
 
 function structuredError(command: string, body: Record<string, unknown>) {
@@ -462,9 +512,9 @@ ${SERVICE_OVERVIEW_POINTER}`,
             'When env.serviceOnDemand is present you may PIN a host port by passing ' +
             'serviceStart/serviceRestart `ports: [{ containerPort, hostPort }]` with a hostPort ' +
             'inside hostPortRange and NOT in usedHostPorts, up to maxPortsPerService entries. That ' +
-            'snapshot is best-effort (a port can be taken between read and start) — the node ' +
-            'reservation is the authoritative, charge-safe guarantee. Pinning is optional: omit ' +
-            'hostPort (or ports entirely) to let the node auto-allocate.'
+            'snapshot is best-effort (a port can be taken between read and start): the node is the ' +
+            'authoritative validator. Pinning is optional and prefer auto-allocation when ' +
+            'charge-safety matters — omit hostPort (or ports entirely) to let the node auto-allocate.'
         })
       } catch (error) {
         return errorPayload(stringifyError(error))
@@ -725,6 +775,19 @@ ${SERVICE_PAYMENT_POINTER}`,
           isEstimate: true,
           environment: env.id,
           payee: env.consumerAddress,
+          // Surface the port-discovery block here too (same shape findServiceEnvironments returns),
+          // so a caller pricing a service can pin a host port without a second round-trip. Omitted
+          // on envs/nodes without Service-on-Demand configured.
+          ...(env.serviceOnDemand
+            ? {
+                serviceOnDemand: {
+                  nodeHost: env.serviceOnDemand.nodeHost,
+                  hostPortRange: env.serviceOnDemand.hostPortRange,
+                  usedHostPorts: env.serviceOnDemand.usedHostPorts,
+                  maxPortsPerService: env.serviceOnDemand.maxPortsPerService
+                }
+              }
+            : {}),
           estimatedCostHuman: cost.costHuman,
           estimatedCostRaw: cost.rawAmount,
           token: cost.feeToken,
@@ -832,10 +895,15 @@ ${P2P_AUTH_SIGNING_POINTER}
             'Provide at most one of `tag`, `checksum`, `dockerfile` — they are mutually exclusive image modes.'
           )
         }
-        const lowPorts = [
-          ...(args.exposedPorts ?? []),
-          ...(args.ports ?? []).map((p) => p.containerPort)
-        ].filter((p) => p < 1024)
+        // `ports` supersedes the legacy `exposedPorts` on the node, so validate only the field that
+        // will actually take effect: the ports' containerPorts when `ports` is supplied (even `[]`),
+        // otherwise exposedPorts. This avoids a false rejection on an exposedPorts value the node
+        // would ignore.
+        const effectiveContainerPorts =
+          args.ports !== undefined
+            ? args.ports.map((p) => p.containerPort)
+            : (args.exposedPorts ?? [])
+        const lowPorts = effectiveContainerPorts.filter((p) => p < 1024)
         if (lowPorts.length) {
           return errorPayload(
             `In-container port(s) ${lowPorts.join(', ')} are below 1024. The container runs with ` +
@@ -843,6 +911,8 @@ ${P2P_AUTH_SIGNING_POINTER}
               `and be charged for, then fail to serve. Reconfigure the app to listen on a port ≥ 1024.`
           )
         }
+        const portsError = portsRequestError(args.ports)
+        if (portsError) return errorPayload(portsError)
 
         const { env, all } = await findEnvironment(nodeClient, node, ms, args.environment)
         if (!env) {
@@ -1320,6 +1390,8 @@ ${P2P_AUTH_SIGNING_POINTER}`,
               `and be charged for, then fail to serve. Reconfigure the app to listen on a port ≥ 1024.`
           )
         }
+        const portsError = portsRequestError(args.ports)
+        if (portsError) return errorPayload(portsError)
 
         const userDataCheck = parseUserData(args.userData)
         // RESPEC is decided ONLY by the image/spec set above. `ports` and `metadata` are
