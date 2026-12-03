@@ -17,11 +17,11 @@ import {
   MetricReader
 } from '@opentelemetry/sdk-metrics'
 import {
-  BasicTracerProvider,
+  TracerProvider,
   InMemorySpanExporter,
   SimpleSpanProcessor,
   type ReadableSpan
-} from '@opentelemetry/sdk-trace-base'
+} from '@opentelemetry/sdk-trace'
 
 /** A reader that never exports on its own — tests pull with `collect()`. */
 class TestMetricReader extends MetricReader {
@@ -39,7 +39,9 @@ metrics.setGlobalMeterProvider(new MeterProvider({ readers: [reader] }))
 
 export const spanExporter = new InMemorySpanExporter()
 trace.setGlobalTracerProvider(
-  new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] })
+  new TracerProvider({
+    spanProcessors: [new SimpleSpanProcessor({ exporter: spanExporter })]
+  })
 )
 
 type AnyDataPoint = DataPoint<number | { count: number; sum?: number }>

@@ -56,10 +56,12 @@ export function initTelemetry(
     sdk = new NodeSDK({
       resource,
       traceExporter: new OTLPTraceExporter(),
-      metricReader: new PeriodicExportingMetricReader({
-        exporter: new OTLPMetricExporter(),
-        exportIntervalMillis: readPositiveInt(env.OTEL_METRIC_EXPORT_INTERVAL, 60_000)
-      }),
+      metricReaders: [
+        new PeriodicExportingMetricReader({
+          exporter: new OTLPMetricExporter(),
+          exportIntervalMillis: readPositiveInt(env.OTEL_METRIC_EXPORT_INTERVAL, 60_000)
+        })
+      ],
       instrumentations: [
         new HttpInstrumentation({
           // The MCP transport is long-lived streaming; tracing every chunk is noise.
