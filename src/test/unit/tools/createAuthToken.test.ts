@@ -1,8 +1,13 @@
 import { expect } from 'chai'
+import { PROTOCOL_COMMANDS } from '@oceanprotocol/lib'
 
 import { registerP2pProviderTools } from '../../../tools/p2pProviderTools.js'
 
 type Handler = (args: any) => Promise<any>
+
+// The real scope value an agent must pass (PROTOCOL_COMMANDS.COMPUTE_START === 'startCompute'),
+// not the `computeStart` method name — kept as the constant so a lib rename can't silently drift.
+const COMPUTE_START_SCOPE = PROTOCOL_COMMANDS.COMPUTE_START
 
 // Hardhat account #0 private key — valid test key, no real funds.
 const VALID_PK = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'
@@ -69,7 +74,7 @@ describe('create_auth_token tool', () => {
       nodeId: 'peer-1',
       ephemeral: true,
       ttlSeconds: 86_400, // request 24h, node caps at 1h
-      scope: ['computeStart']
+      scope: [COMPUTE_START_SCOPE]
     })
     const after = Date.now()
     expect(res.isError).to.not.equal(true)
@@ -77,8 +82,8 @@ describe('create_auth_token tool', () => {
     // Clamped to the node cap LESS the 60s clock-skew margin (3600 - 60 = 3540s), never 24h.
     const expectedTtlMs = (3600 - 60) * 1000
     expect(out.validUntil).to.be.within(before + expectedTtlMs, after + expectedTtlMs)
-    expect(passedOptions.scope).to.deep.equal(['computeStart'])
-    expect(out.scope).to.deep.equal(['computeStart'])
+    expect(passedOptions.scope).to.deep.equal([COMPUTE_START_SCOPE])
+    expect(out.scope).to.deep.equal([COMPUTE_START_SCOPE])
   })
 
   it('forwards allowUnverifiedIssuer only when explicitly set', async () => {
@@ -168,11 +173,11 @@ describe('create_auth_token tool', () => {
     const res = await getHandler(nodeClient)({
       nodeId: 'peer-1',
       privateKey: VALID_PK,
-      scope: ['computeStart']
+      scope: [COMPUTE_START_SCOPE]
     })
     const out = resultObject(res)
     expect(out.validUntil).to.equal(seen.opts.validUntil)
-    expect(out.scope).to.deep.equal(['computeStart'])
+    expect(out.scope).to.deep.equal([COMPUTE_START_SCOPE])
     expect(res.content[0].text).to.not.contain(VALID_PK)
   })
 
@@ -231,6 +236,36 @@ describe('create_auth_token tool', () => {
     expect(res.isError).to.equal(true)
     expect(res.content[0].text).to.not.contain('allowUnverifiedIssuer')
     expect(res.content[0].text).to.match(/identity could not be verified/i)
+  })
+
+  it('an over-cap lifetime error advises a SMALLER ttlSeconds', async () => {
+    const nodeClient = {
+      createAuthTokenWithSigner() {
+        return Promise.reject(
+          new Error(
+            "validUntil exceeds the node's maxTokenLifetime (3600s); choose an earlier expiry."
+          )
+        )
+      }
+    }
+    const res = await getHandler(nodeClient)({ nodeId: 'peer-1', ephemeral: true })
+    expect(res.isError).to.equal(true)
+    expect(res.content[0].text).to.match(/smaller ttlSeconds/i)
+    expect(res.content[0].text).to.not.match(/larger ttlSeconds/i)
+  })
+
+  it('an already-past expiry is NOT treated as over-cap (no "smaller ttl" advice)', async () => {
+    // "must be in the future" means the computed expiry is in the past (clock skew / tiny TTL);
+    // advising a smaller TTL would make it worse, so the two cases must stay distinct.
+    const nodeClient = {
+      createAuthTokenWithSigner() {
+        return Promise.reject(new Error('validUntil must be in the future'))
+      }
+    }
+    const res = await getHandler(nodeClient)({ nodeId: 'peer-1', ephemeral: true })
+    expect(res.isError).to.equal(true)
+    expect(res.content[0].text).to.not.match(/smaller ttlSeconds/i)
+    expect(res.content[0].text).to.match(/larger ttlSeconds/i)
   })
 
   it('privateKey: a downstream mint failure never echoes the key', async () => {

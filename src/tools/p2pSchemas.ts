@@ -6,6 +6,7 @@ import {
   type CompleteSignature,
   type SignerOrAuthTokenOrSignature
 } from '@oceanprotocol/lib'
+import { checkAuthTokenUsable } from '../utils/auth.js'
 
 export type NodeP2PInput = {
   nodeId: string | null
@@ -240,7 +241,12 @@ export function timeoutMs(timeoutSeconds: number | undefined): number {
 
 export function resolveAuth(
   authToken: string | undefined,
-  completeSignature: CompleteSignature | undefined
+  completeSignature: CompleteSignature | undefined,
+  // Optional scoped-token pre-flight context: the target node peerId and the PROTOCOL_COMMANDS
+  // value this tool issues. When given and an authToken is used, a v2 token whose signed claims
+  // already rule out this command/node is rejected here — before a pointless network round-trip —
+  // with a clear reason. Omit either field to skip that gate (the node still enforces it).
+  preflight?: { nodePeerId?: string | null; command?: string }
 ): SignerOrAuthTokenOrSignature {
   const hasToken = authToken !== undefined && authToken.length > 0
   const hasSig = completeSignature !== undefined
@@ -250,6 +256,20 @@ export function resolveAuth(
   if (!hasToken && !hasSig) {
     throw new Error('Provide exactly one of authToken or completeSignature')
   }
-  if (hasToken) return authToken
+  if (hasToken) {
+    if (preflight) {
+      const reason = checkAuthTokenUsable(authToken, {
+        nodePeerId: preflight.nodePeerId ?? undefined,
+        command: preflight.command
+      })
+      if (reason) {
+        throw new Error(
+          `This auth token will not work for this call: ${reason}. ` +
+            '(Checked locally from the token claims; the node makes the final decision.)'
+        )
+      }
+    }
+    return authToken
+  }
   return completeSignature as CompleteSignature
 }

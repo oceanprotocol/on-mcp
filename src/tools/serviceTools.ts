@@ -883,7 +883,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.SERVICE_START
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const ms = timeoutMs(args.timeout)
 
@@ -1080,7 +1083,10 @@ ${P2P_AUTH_SIGNING_POINTER}`,
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.SERVICE_GET_STATUS
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const ms = timeoutMs(args.timeout)
 
@@ -1161,7 +1167,10 @@ ${P2P_AUTH_SIGNING_POINTER}`,
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.SERVICE_LIST
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const filters = {
           ...(args.status !== undefined ? { status: args.status as never } : {}),
@@ -1253,7 +1262,10 @@ ${P2P_AUTH_SIGNING_POINTER}`,
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.SERVICE_EXTEND
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const ms = timeoutMs(args.timeout)
 
@@ -1339,7 +1351,10 @@ ${P2P_AUTH_SIGNING_POINTER}`,
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.SERVICE_RESTART
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
 
         const containerParams = {
@@ -1458,7 +1473,10 @@ ${P2P_AUTH_SIGNING_POINTER}`,
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.SERVICE_STOP
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const result = await nodeClient.serviceStop(
           node,
@@ -1513,7 +1531,10 @@ ${P2P_AUTH_SIGNING_POINTER}`,
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.SERVICE_GET_STREAMABLE_LOGS
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const since = args.since ?? DEFAULT_LOG_SINCE
         const result = await nodeClient.serviceLogs(

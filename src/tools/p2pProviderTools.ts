@@ -150,6 +150,11 @@ function sanitizeMintError(
     )
   }
   // Key-free, actionable lib errors are safe to relay even on the private-key path.
+  // Distinguish an already-past expiry from an over-cap one: a smaller TTL only fixes the latter,
+  // and would make the former (clock skew / too-small TTL) worse, so keep the advice apart.
+  if (/validUntil must be in the future/i.test(raw)) {
+    return 'The computed token expiry was not in the future (system clock skew or too-small ttlSeconds) — check the clock and retry with a larger ttlSeconds.'
+  }
   if (/validUntil|maxTokenLifetime/i.test(raw)) {
     return "Requested token lifetime exceeds the node's maximum — retry with a smaller ttlSeconds."
   }
@@ -395,7 +400,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async ({ nodeId, multiaddress, timeout, authToken, completeSignature, ddo }) => {
       try {
-        const auth = resolveAuth(authToken, completeSignature)
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.VALIDATE_DDO
+        })
         const node = parseNodeTarget(nodeId, multiaddress)
         const result = await nodeClient.validateDdo(
           node,
@@ -671,7 +679,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.COMPUTE_START
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
 
         const gate = await escrowPreflightGate(nodeClient, evmRegistry, args)
@@ -739,7 +750,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.FREE_COMPUTE_START
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const result = await nodeClient.freeComputeStart(
           node,
@@ -798,7 +812,10 @@ ${P2P_AUTH_SIGNING_POINTER}
       agreementId
     }) => {
       try {
-        const auth = resolveAuth(authToken, completeSignature)
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.COMPUTE_STOP
+        })
         const node = parseNodeTarget(nodeId, multiaddress)
         const result = await nodeClient.computeStop(
           jobId,
@@ -842,7 +859,10 @@ ${P2P_AUTH_SIGNING_POINTER}
       agreementId
     }) => {
       try {
-        const auth = resolveAuth(authToken, completeSignature)
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.COMPUTE_GET_STATUS
+        })
         const node = parseNodeTarget(nodeId, multiaddress)
         const result = await nodeClient.computeStatus(
           node,
@@ -904,7 +924,10 @@ ${P2P_AUTH_SIGNING_POINTER}
       maxBytes
     }) => {
       try {
-        const auth = resolveAuth(authToken, completeSignature)
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.COMPUTE_GET_RESULT
+        })
         const node = parseNodeTarget(nodeId, multiaddress)
         const result = await nodeClient.getComputeResultBase64(
           node,
@@ -948,7 +971,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.GET_LOGS
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const result = await nodeClient.downloadNodeLogs(
           node,
@@ -999,7 +1025,10 @@ ${P2P_AUTH_SIGNING_POINTER}
       accessLists
     }) => {
       try {
-        const auth = resolveAuth(authToken, completeSignature)
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_CREATE_BUCKET
+        })
         const node = parseNodeTarget(nodeId, multiaddress)
         const result = await nodeClient.createPersistentStorageBucket(
           node,
@@ -1033,7 +1062,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async ({ nodeId, multiaddress, timeout, authToken, completeSignature, owner }) => {
       try {
-        const auth = resolveAuth(authToken, completeSignature)
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_GET_BUCKETS
+        })
         const node = parseNodeTarget(nodeId, multiaddress)
         const result = await nodeClient.getPersistentStorageBuckets(
           node,
@@ -1067,7 +1099,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async ({ nodeId, multiaddress, timeout, authToken, completeSignature, bucketId }) => {
       try {
-        const auth = resolveAuth(authToken, completeSignature)
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_LIST_FILES
+        })
         const node = parseNodeTarget(nodeId, multiaddress)
         const result = await nodeClient.listPersistentStorageFiles(
           node,
@@ -1112,7 +1147,10 @@ ${P2P_AUTH_SIGNING_POINTER}
       fileName
     }) => {
       try {
-        const auth = resolveAuth(authToken, completeSignature)
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_GET_FILE_OBJECT
+        })
         const node = parseNodeTarget(nodeId, multiaddress)
         const result = await nodeClient.getPersistentStorageFileObject(
           node,
@@ -1156,7 +1194,10 @@ ${P2P_AUTH_SIGNING_POINTER}
       fileName
     }) => {
       try {
-        const auth = resolveAuth(authToken, completeSignature)
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_DELETE_FILE
+        })
         const node = parseNodeTarget(nodeId, multiaddress)
         const result = await nodeClient.deletePersistentStorageFile(
           node,
@@ -1231,7 +1272,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.DOWNLOAD
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const result = await nodeClient.downloadAssetFileBase64(
           node,
@@ -1276,7 +1320,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.ENCRYPT
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const result = await nodeClient.encryptBlob(
           node,
@@ -1336,7 +1383,7 @@ ${P2P_AUTH_SIGNING_POINTER}
 - **ephemeral: true** — server-generated throwaway key; the returned \`privateKey\` is shown so the user can keep or fund it (funded ephemeral = paid jobs).
 - **privateKey** — user's existing key (typically already funded). **Pasted keys transit the chat/LLM — testnet only.** Never echoed back.
 
-**Token expiry & scope (ocean.js v11):** every token is a **node-scoped v2 token** with a required expiry. By default it lives for 24h, clamped down to the node's advertised \`maxTokenLifetime\`; pass \`ttlSeconds\` to shorten it. Optionally restrict it to specific protocol commands with \`scope\` (e.g. just \`computeStart\`). Minting runs a node-identity challenge; only a legacy node that predates it needs \`allowUnverifiedIssuer: true\` (insecure — avoid).
+**Token expiry & scope (ocean.js v11):** every token is a **node-scoped v2 token** with a required expiry. By default it lives for 24h, clamped down to the node's advertised \`maxTokenLifetime\`; pass \`ttlSeconds\` to shorten it. Optionally restrict it to specific protocol commands with \`scope\` (e.g. just \`${PROTOCOL_COMMANDS.COMPUTE_START}\`). Minting runs a node-identity challenge; only a legacy node that predates it needs \`allowUnverifiedIssuer: true\` (insecure — avoid).
 
 **Returns:** \`token\` (pass as \`authToken\` later), \`consumerAddress\`, \`validUntil\` (epoch ms), and \`scope\` when set. For \`ephemeral\`, also \`privateKey\` + disclaimer.`,
       inputSchema: {
@@ -1559,7 +1606,10 @@ ${P2P_AUTH_SIGNING_POINTER}
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.COMPUTE_GET_STREAMABLE_LOGS
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const result = await nodeClient.computeStreamableLogsBase64(
           node,
@@ -1595,7 +1645,10 @@ ${P2P_AUTH_SIGNING_POINTER}`,
     },
     async (args) => {
       try {
-        const auth = resolveAuth(args.authToken, args.completeSignature)
+        const auth = resolveAuth(args.authToken, args.completeSignature, {
+          nodePeerId: args.nodeId,
+          command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_UPLOAD_FILE
+        })
         const node = parseNodeTarget(args.nodeId, args.multiaddress)
         const result = await nodeClient.uploadPersistentStorageFile(
           node,

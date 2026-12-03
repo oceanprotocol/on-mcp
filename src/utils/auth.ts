@@ -1,29 +1,108 @@
 import { Wallet, getAddress } from 'ethers'
+import { AUTH_TOKEN_VERSION, UNRESTRICTED_AUDIENCE } from '@oceanprotocol/lib'
+
+/**
+ * Claims readable from an ocean-node auth-token JWT payload. The v2 scoped-token fields
+ * (`v`/`audience`/`scope`/`validUntil`) are absent on legacy (pre-v2) tokens, and `audience`/`scope`
+ * are omitted on a v2 token that left them unrestricted. Mirror of ocean-node's claim set.
+ */
+export interface AuthTokenClaims {
+  address?: string
+  /** Token version. Absent ⇒ legacy (unrestricted) token; 2 ⇒ node-scoped v2 token. */
+  v?: number
+  /** Node peerIds the token is valid at. Absent/empty ⇒ unrestricted (any node). */
+  audience?: string[]
+  /** Protocol commands the token may perform (PROTOCOL_COMMANDS values). Absent/empty ⇒ any. */
+  scope?: string[]
+  /** Absolute expiry, epoch ms. Required on every v2 token. */
+  validUntil?: number
+}
+
+/**
+ * Base64url-decode an auth-token JWT payload **without verifying** the signature — the token is
+ * HS256-signed with the node's own secret, which this MCP server does not hold. Returns null when
+ * the token is not a decodable JWT. The claims are a client-side hint only (consumer address,
+ * scoped-token pre-flight); the node re-validates authoritatively on every call.
+ */
+export function decodeAuthTokenClaims(authToken: string): AuthTokenClaims | null {
+  const parts = authToken.split('.')
+  if (parts.length < 2) return null
+  try {
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8')
+    const payload = JSON.parse(json) as Record<string, unknown>
+    if (!payload || typeof payload !== 'object') return null
+    const strArray = (v: unknown): string[] | undefined =>
+      Array.isArray(v) ? v.filter((e): e is string => typeof e === 'string') : undefined
+    return {
+      address: typeof payload.address === 'string' ? payload.address : undefined,
+      v: typeof payload.v === 'number' ? payload.v : undefined,
+      audience: strArray(payload.audience),
+      scope: strArray(payload.scope),
+      validUntil: typeof payload.validUntil === 'number' ? payload.validUntil : undefined
+    }
+  } catch {
+    return null
+  }
+}
 
 /**
  * Decode the `address` claim from an ocean-node auth-token JWT **without verifying** the
- * signature. The token is HS256-signed with the node's own secret, so this MCP server cannot
- * verify it — we only base64url-decode the payload to learn the consumer address for read-only
- * escrow checks. The node re-validates the token itself when the job actually starts. Treat the
- * returned address as a hint, never as authenticated identity.
+ * signature. See {@link decodeAuthTokenClaims}. Treat the returned address as a hint, never as
+ * authenticated identity.
  */
 export function decodeAuthTokenAddress(authToken: string): string {
-  const parts = authToken.split('.')
-  if (parts.length < 2) {
+  if (authToken.split('.').length < 2) {
     throw new Error('Invalid auth token: not a JWT (expected header.payload.signature)')
   }
-  let payload: Record<string, unknown>
-  try {
-    const json = Buffer.from(parts[1], 'base64url').toString('utf8')
-    payload = JSON.parse(json)
-  } catch {
+  const claims = decodeAuthTokenClaims(authToken)
+  if (!claims) {
     throw new Error('Invalid auth token: payload is not valid base64url JSON')
   }
-  const { address } = payload
-  if (typeof address !== 'string' || address.length === 0) {
+  if (!claims.address) {
     throw new Error('Invalid auth token: missing `address` claim')
   }
-  return getAddress(address)
+  return getAddress(claims.address)
+}
+
+/**
+ * Client-side pre-flight for a scoped (v2) auth token, mirroring ocean-node's `enforceScopedClaims`.
+ * Returns a human-readable reason the token would be REJECTED for this command at this node, or
+ * null when it is usable or cannot be pre-checked.
+ *
+ * It reports ONLY a positive, certain mismatch — an expired v2 token, a target peerId absent from a
+ * present `audience`, or a command absent from a present `scope`. Anything uncertain (undecodable
+ * token, legacy token, absent claim, unknown target peerId or command, the unrestricted-audience
+ * sentinel) returns null, so the pre-flight can never block a token the node would accept. It does
+ * not replace node authorization: revocation, payment, policy and the node's own clock still apply.
+ */
+export function checkAuthTokenUsable(
+  authToken: string,
+  target: { nodePeerId?: string; command?: string }
+): string | null {
+  const claims = decodeAuthTokenClaims(authToken)
+  // Not decodable, or a legacy (pre-v2) token carrying no scoped claims ⇒ nothing to pre-check.
+  if (!claims || claims.v !== AUTH_TOKEN_VERSION) return null
+
+  // Expiry — the one gate that needs no target context.
+  if (typeof claims.validUntil === 'number' && claims.validUntil <= Date.now()) {
+    const agoSeconds = Math.round((Date.now() - claims.validUntil) / 1000)
+    return `the token expired ${agoSeconds}s ago (validUntil ${claims.validUntil} epoch-ms); mint a fresh token`
+  }
+  // Audience — only when both the claim and the concrete target peerId are known. A lone
+  // unrestricted sentinel is treated as no restriction (the lib omits it, but stay lenient).
+  const audience = claims.audience?.filter((a) => a !== UNRESTRICTED_AUDIENCE)
+  if (audience && audience.length && target.nodePeerId) {
+    if (!audience.includes(target.nodePeerId)) {
+      return `the token is bound to node(s) [${audience.join(', ')}] and is not valid at the target node ${target.nodePeerId}`
+    }
+  }
+  // Scope — only when both the claim and the concrete command are known.
+  if (claims.scope && claims.scope.length && target.command) {
+    if (!claims.scope.includes(target.command)) {
+      return `the token scope [${claims.scope.join(', ')}] does not permit the '${target.command}' command`
+    }
+  }
+  return null
 }
 
 /**
