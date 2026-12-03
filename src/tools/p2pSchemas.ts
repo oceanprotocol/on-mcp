@@ -6,6 +6,7 @@ import {
   type CompleteSignature,
   type SignerOrAuthTokenOrSignature
 } from '@oceanprotocol/lib'
+import { checkAuthTokenUsable } from '../utils/auth.js'
 
 export type NodeP2PInput = {
   nodeId: string | null
@@ -30,7 +31,9 @@ Build **one string with no separators** (same as BaseProvider \`getSignature\` i
 
 \`protocolCommand\` must be the exact command string for this call (see PROTOCOL_COMMANDS in @oceanprotocol/lib), e.g. \`${PROTOCOL_COMMANDS.COMPUTE_START}\` for paid compute start.
 
-\`issuerPeerId\` is **empty (\`''\`) for every command except \`${PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN}\`**, where it is the target node's libp2p peerId (the \`id\` field from **node_status**). Getting this wrong yields a signature the node rejects — with an empty suffix the string is identical to the pre-v9 form, so only token minting is affected.
+\`issuerPeerId\` is the **target node's libp2p peerId** (the \`id\` field from **node_status**) and is appended for **every signed command** (ocean.js v11, anti-replay: a signature made for one node cannot be replayed against another). Omitting it yields a signature the node rejects. When you pass identity as a \`privateKey\`/\`authToken\` the MCP tools derive and append the peerId for you; **only a hand-built \`completeSignature\` must append it itself** (use the target node's \`id\` from **node_status**).
+
+> **create_auth_token is a special case.** Its v11 signed message carries an extra scoped-token suffix (\`|v:…|aud:…|cmd:…|exp:…\`) and a required \`validUntil\`. **Do not hand-build it** — call the \`create_auth_token\` tool (ephemeral or your own key) or mint a JWT in the dashboard, then pass the result as \`authToken\`.
 
 ### Nonce workflow
 1. Call **getNonce** with the same target node and your **consumerAddress**.
@@ -60,7 +63,7 @@ If you reimplement signing without ocean.js, your wallet must produce the same E
 | uploadPersistentStorageFile | \`${PROTOCOL_COMMANDS.PERSISTENT_STORAGE_UPLOAD_FILE}\` |
 | encrypt (p2p_encrypt) | \`${PROTOCOL_COMMANDS.ENCRYPT}\` |
 | download_asset_file | \`${PROTOCOL_COMMANDS.DOWNLOAD}\` |
-| create_auth_token | \`${PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN}\` — **append the node peerId** to the signed message (see above) |
+| create_auth_token | \`${PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN}\` — **use the \`create_auth_token\` tool, do not hand-build** (v2 scoped-token message + required validUntil; see above) |
 | serviceStart | \`${PROTOCOL_COMMANDS.SERVICE_START}\` |
 | serviceStatus | \`${PROTOCOL_COMMANDS.SERVICE_GET_STATUS}\` |
 | getServices | \`${PROTOCOL_COMMANDS.SERVICE_LIST}\` |
@@ -238,7 +241,12 @@ export function timeoutMs(timeoutSeconds: number | undefined): number {
 
 export function resolveAuth(
   authToken: string | undefined,
-  completeSignature: CompleteSignature | undefined
+  completeSignature: CompleteSignature | undefined,
+  // Optional scoped-token pre-flight context: the target node peerId and the PROTOCOL_COMMANDS
+  // value this tool issues. When given and an authToken is used, a v2 token whose signed claims
+  // already rule out this command/node is rejected here — before a pointless network round-trip —
+  // with a clear reason. Omit either field to skip that gate (the node still enforces it).
+  preflight?: { nodePeerId?: string | null; command?: string }
 ): SignerOrAuthTokenOrSignature {
   const hasToken = authToken !== undefined && authToken.length > 0
   const hasSig = completeSignature !== undefined
@@ -248,6 +256,20 @@ export function resolveAuth(
   if (!hasToken && !hasSig) {
     throw new Error('Provide exactly one of authToken or completeSignature')
   }
-  if (hasToken) return authToken
+  if (hasToken) {
+    if (preflight) {
+      const reason = checkAuthTokenUsable(authToken, {
+        nodePeerId: preflight.nodePeerId ?? undefined,
+        command: preflight.command
+      })
+      if (reason) {
+        throw new Error(
+          `This auth token will not work for this call: ${reason}. ` +
+            '(Checked locally from the token claims; the node makes the final decision.)'
+        )
+      }
+    }
+    return authToken
+  }
   return completeSignature as CompleteSignature
 }

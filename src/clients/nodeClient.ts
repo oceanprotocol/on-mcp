@@ -1,6 +1,8 @@
 import {
   DDO,
   ProviderInstance,
+  type AuthTokenOptions,
+  type AuthTokenPolicy,
   type ComputeAlgorithm,
   type ComputeAsset,
   type ComputeJobMetadata,
@@ -744,16 +746,47 @@ export class NodeClient {
     }
   }
 
-  /** Mint a JWT by signing with a Signer (ephemeral or user key); ocean.js fetches the nonce and signs internally. */
+  /**
+   * Read the node's auth-token policy (ocean.js v11 scoped-token support). Returns `undefined`
+   * when the node responded but predates scoped tokens (no `authTokenPolicy`); throws when the
+   * node is unreachable. Callers use `maxTokenLifetime` (seconds) to bound `validUntil`.
+   */
+  async getNodeAuthTokenPolicy(
+    node: NodeP2P,
+    timeout: number
+  ): Promise<AuthTokenPolicy | undefined> {
+    try {
+      return await ProviderInstance.getNodeAuthTokenPolicy(
+        node,
+        AbortSignal.timeout(timeout)
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`P2P getNodeAuthTokenPolicy failed: ${message}`)
+    }
+  }
+
+  /**
+   * Mint a JWT by signing with a Signer (ephemeral or user key); ocean.js fetches the nonce and
+   * signs internally.
+   *
+   * ocean.js v11 BREAKING: every token is a node-scoped v2 token and `options.validUntil` (epoch
+   * ms) is REQUIRED — the lib does not default it, and an over-cap value is rejected (not clamped)
+   * against the node's `maxTokenLifetime`. The caller MUST supply `validUntil` (see the
+   * `create_auth_token` tool, which derives it from `getNodeAuthTokenPolicy`). Minting also runs the
+   * node-identity (OJ-03) challenge; a pre-OJ-03 node needs `options.allowUnverifiedIssuer: true`.
+   */
   async createAuthTokenWithSigner(
     node: NodeP2P,
     signer: Signer,
-    timeout: number
+    timeout: number,
+    options: AuthTokenOptions
   ): Promise<string> {
     try {
       const token = await getP2p().generateAuthToken(
         signer,
         node,
+        options,
         AbortSignal.timeout(timeout)
       )
       return typeof token === 'string' ? token : `${token}`
