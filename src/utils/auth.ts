@@ -1,5 +1,6 @@
 import { Wallet, getAddress } from 'ethers'
 import { AUTH_TOKEN_VERSION, UNRESTRICTED_AUDIENCE } from '@oceanprotocol/lib'
+import { peerIdFromString } from '@libp2p/peer-id'
 
 /**
  * Claims readable from an ocean-node auth-token JWT payload. The v2 scoped-token fields
@@ -65,6 +66,19 @@ export function decodeAuthTokenAddress(authToken: string): string {
 }
 
 /**
+ * Canonicalize a peerId to the base58 string ocean-node stores and compares against (the same form
+ * the lib writes into a token's audience). Returns null when the value does not parse as a peerId,
+ * so the caller can skip a comparison it cannot make reliably rather than risk a false mismatch.
+ */
+function canonicalPeerId(value: string): string | null {
+  try {
+    return peerIdFromString(value).toString()
+  } catch {
+    return null
+  }
+}
+
+/**
  * Client-side pre-flight for a scoped (v2) auth token, mirroring ocean-node's `enforceScopedClaims`.
  * Returns a human-readable reason the token would be REJECTED for this command at this node, or
  * null when it is usable or cannot be pre-checked.
@@ -92,8 +106,18 @@ export function checkAuthTokenUsable(
   // unrestricted sentinel is treated as no restriction (the lib omits it, but stay lenient).
   const audience = claims.audience?.filter((a) => a !== UNRESTRICTED_AUDIENCE)
   if (audience && audience.length && target.nodePeerId) {
-    if (!audience.includes(target.nodePeerId)) {
-      return `the token is bound to node(s) [${audience.join(', ')}] and is not valid at the target node ${target.nodePeerId}`
+    // Compare canonical peer identities, not raw strings: one peerId has several valid encodings
+    // (base58btc vs base32 CIDv1), so a raw-string compare could falsely reject a matching node.
+    // Canonicalize both sides the way the lib does. If the target peerId does not canonicalize, skip
+    // this gate (fail open) rather than risk a false block; an audience entry that does not parse
+    // falls back to its raw string (a genuinely malformed entry still won't match, as the node too
+    // would reject it).
+    const targetId = canonicalPeerId(target.nodePeerId)
+    if (targetId) {
+      const audienceIds = audience.map((a) => canonicalPeerId(a) ?? a)
+      if (!audienceIds.includes(targetId)) {
+        return `the token is bound to node(s) [${audience.join(', ')}] and is not valid at the target node ${target.nodePeerId}`
+      }
     }
   }
   // Scope — only when both the claim and the concrete command are known.

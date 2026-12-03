@@ -8,8 +8,11 @@ import {
 import { checkAuthTokenUsable } from '../../../utils/auth.js'
 import { resolveAuth } from '../../../tools/p2pSchemas.js'
 
-const NODE_A = '16Uiu2HAmNodeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
-const NODE_B = '16Uiu2HAmNodeBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
+// Real libp2p peerIds (so canonicalization is exercised, not a no-op on placeholder strings).
+const NODE_A = '12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp'
+const NODE_B = '12D3KooWGBNjxKWVKmGaXm8DQEt1xEBYt3JxfHEBHbTubZCg5qsq'
+// NODE_A in base32 CIDv1 — a different valid encoding of the *same* identity.
+const NODE_A_BASE32 = 'bafzaajaiaejcatfvvp3k26p36wv3zsx4yju5qxgsmupnjoefwwdj6ja25xyklorj'
 // DOWNLOAD === 'download', COMPUTE_START === 'startCompute'
 const { DOWNLOAD, COMPUTE_START: START } = PROTOCOL_COMMANDS
 
@@ -74,6 +77,27 @@ describe('checkAuthTokenUsable (scoped-token pre-flight)', () => {
   it('does NOT block on audience when the target peerId is unknown (fail open)', () => {
     const token = v2Token({ audience: [NODE_B] })
     expect(checkAuthTokenUsable(token, { command: DOWNLOAD })).to.equal(null)
+  })
+
+  it('matches the same identity across encodings: base32 audience vs base58 target', () => {
+    const token = v2Token({ audience: [NODE_A_BASE32] })
+    expect(
+      checkAuthTokenUsable(token, { nodePeerId: NODE_A, command: DOWNLOAD })
+    ).to.equal(null)
+  })
+
+  it('matches the same identity across encodings: base58 audience vs base32 target', () => {
+    const token = v2Token({ audience: [NODE_A] })
+    expect(
+      checkAuthTokenUsable(token, { nodePeerId: NODE_A_BASE32, command: DOWNLOAD })
+    ).to.equal(null)
+  })
+
+  it('skips the audience gate when the target peerId cannot be canonicalized (fail open)', () => {
+    const token = v2Token({ audience: [NODE_A] })
+    expect(
+      checkAuthTokenUsable(token, { nodePeerId: 'not-a-peer-id', command: DOWNLOAD })
+    ).to.equal(null)
   })
 
   it('treats a lone unrestricted-audience sentinel as no restriction', () => {
