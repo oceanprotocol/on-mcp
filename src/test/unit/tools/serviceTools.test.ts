@@ -1,8 +1,10 @@
 import { expect } from 'chai'
+import { z } from 'zod/v4'
 import type { ComputeEnvironment } from '@oceanprotocol/lib'
 
 import { NodeClient } from '../../../clients/nodeClient.js'
 import { registerServiceTools, serviceEscrowGate } from '../../../tools/serviceTools.js'
+import { serviceContainerSpecSchema } from '../../../tools/serviceSchemas.js'
 import type { EscrowPreflightResult } from '../../../tools/escrowPreflight.js'
 
 type Handler = (args: Record<string, unknown>) => Promise<{
@@ -272,6 +274,591 @@ describe('registerServiceTools', () => {
     })
   })
 
+  describe('serviceStart ports & metadata', () => {
+    const startedJob: Record<string, unknown>[] = [
+      { serviceId: 'svc-1', status: 10, statusText: '', endpoints: [], payment: {} }
+    ]
+
+    it('forwards `ports` alongside the legacy `exposedPorts` (both on the wire)', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        exposedPorts: [8080],
+        ports: [{ containerPort: 8080, hostPort: 30001 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      const sent = start.firstCallArgs()[2] as Record<string, unknown>
+      expect(sent.exposedPorts).to.deep.equal([8080])
+      expect(sent.ports).to.deep.equal([{ containerPort: 8080, hostPort: 30001 }])
+    })
+
+    it('rejects a `ports` entry with containerPort < 1024 before charging', async () => {
+      const nodeClient = new NodeClient()
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [{ containerPort: 80 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('below 1024')
+      expect(start.called).to.equal(false)
+    })
+
+    it('advisory-rejects an out-of-range pinned hostPort ONLY when serviceOnDemand is present', async () => {
+      const nodeClient = new NodeClient()
+      stub(
+        nodeClient,
+        'getComputeEnvironments',
+        resolves([
+          env({
+            serviceOnDemand: {
+              nodeHost: 'node.example',
+              hostPortRange: [30000, 30100],
+              usedHostPorts: [],
+              maxPortsPerService: 5
+            }
+          })
+        ])
+      )
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [{ containerPort: 8080, hostPort: 40000 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('hostPortRange')
+      expect(start.called).to.equal(false)
+    })
+
+    it('advisory-rejects too many ports when maxPortsPerService is set', async () => {
+      const nodeClient = new NodeClient()
+      stub(
+        nodeClient,
+        'getComputeEnvironments',
+        resolves([
+          env({
+            serviceOnDemand: {
+              nodeHost: 'node.example',
+              hostPortRange: [30000, 30100],
+              usedHostPorts: [],
+              maxPortsPerService: 1
+            }
+          })
+        ])
+      )
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [{ containerPort: 8080 }, { containerPort: 8081 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('maxPortsPerService')
+      expect(start.called).to.equal(false)
+    })
+
+    it('does NOT block a pinned/over-cap port when the env omits serviceOnDemand', async () => {
+      const nodeClient = new NodeClient()
+      // Plain env() has no serviceOnDemand — the node stays the sole validator.
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [{ containerPort: 8080 }, { containerPort: 8081 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(start.called).to.equal(true)
+      // The pinned ports must still reach the wire — the missing advisory never silently drops them.
+      const sent = start.firstCallArgs()[2] as { ports?: unknown }
+      expect(sent.ports).to.deep.equal([{ containerPort: 8080 }, { containerPort: 8081 }])
+    })
+
+    it('positive control: an in-range pinned hostPort at the inclusive bounds is NOT blocked', async () => {
+      const nodeClient = new NodeClient()
+      stub(
+        nodeClient,
+        'getComputeEnvironments',
+        resolves([
+          env({
+            serviceOnDemand: {
+              nodeHost: 'node.example',
+              hostPortRange: [30000, 30100],
+              usedHostPorts: [],
+              maxPortsPerService: 5
+            }
+          })
+        ])
+      )
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        // 30000 and 30100 are the inclusive bounds; an auto-allocate entry must not be range-checked.
+        ports: [
+          { containerPort: 8080, hostPort: 30000 },
+          { containerPort: 8081, hostPort: 30100 },
+          { containerPort: 8082 }
+        ],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.not.equal(true)
+      expect(start.called).to.equal(true)
+    })
+
+    it('accepts exactly maxPortsPerService entries but rejects one more', async () => {
+      const makeEnv = () =>
+        env({
+          serviceOnDemand: {
+            nodeHost: 'node.example',
+            hostPortRange: [30000, 30100],
+            usedHostPorts: [],
+            maxPortsPerService: 2
+          }
+        })
+      const base = {
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      }
+
+      const okClient = new NodeClient()
+      stub(okClient, 'getComputeEnvironments', resolves([makeEnv()]))
+      const okStart = stub(okClient, 'serviceStart', resolves(startedJob))
+      await registerAndCollect(okClient).get('serviceStart')!({
+        ...base,
+        ports: [{ containerPort: 8080 }, { containerPort: 8081 }]
+      })
+      expect(okStart.called).to.equal(true)
+
+      const overClient = new NodeClient()
+      stub(overClient, 'getComputeEnvironments', resolves([makeEnv()]))
+      const overStart = stub(overClient, 'serviceStart')
+      const over = await registerAndCollect(overClient).get('serviceStart')!({
+        ...base,
+        ports: [{ containerPort: 8080 }, { containerPort: 8081 }, { containerPort: 8082 }]
+      })
+      expect(over.isError).to.equal(true)
+      expect(over.content[0].text).to.contain('maxPortsPerService')
+      expect(overStart.called).to.equal(false)
+    })
+
+    it('omits both fields on the wire when neither is supplied (legacy callers)', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      const sent = start.firstCallArgs()[2] as Record<string, unknown>
+      expect(sent).to.not.have.property('ports')
+      expect(sent).to.not.have.property('metadata')
+    })
+
+    it('forwards `metadata` when supplied', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        metadata: { env: 'staging', replicas: 2, pinned: true },
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      const sent = start.firstCallArgs()[2] as Record<string, unknown>
+      expect(sent.metadata).to.deep.equal({ env: 'staging', replicas: 2, pinned: true })
+    })
+
+    it('rejects more than 64 ports entries before any node call', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const ports = Array.from({ length: 65 }, (_, i) => ({ containerPort: 2000 + i }))
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports,
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Too many ports')
+      expect(start.called).to.equal(false)
+    })
+
+    it('accepts exactly 64 ports entries (boundary)', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const ports = Array.from({ length: 64 }, (_, i) => ({ containerPort: 2000 + i }))
+      await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports,
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(start.called).to.equal(true)
+    })
+
+    it('rejects a duplicate containerPort', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [{ containerPort: 8080 }, { containerPort: 8080, hostPort: 30001 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Duplicate containerPort')
+      expect(start.called).to.equal(false)
+    })
+
+    it('rejects a duplicate pinned hostPort but allows multiple auto-allocated entries', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const dup = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [
+          { containerPort: 8080, hostPort: 30001 },
+          { containerPort: 8081, hostPort: 30001 }
+        ],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(dup.isError).to.equal(true)
+      expect(dup.content[0].text).to.contain('Duplicate pinned hostPort')
+      expect(start.called).to.equal(false)
+
+      // Two entries WITHOUT hostPort are not a conflict — both auto-allocate.
+      const okClient = new NodeClient()
+      stub(okClient, 'getComputeEnvironments', resolves([env()]))
+      const okStart = stub(okClient, 'serviceStart', resolves(startedJob))
+      await registerAndCollect(okClient).get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        ports: [{ containerPort: 8080 }, { containerPort: 8081 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(okStart.called).to.equal(true)
+    })
+
+    it('ignores a low exposedPorts value when `ports` is supplied (ports supersedes)', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      // exposedPorts:[80] would be rejected on its own, but `ports` supersedes it on the node, so
+      // the start must proceed and only the `ports` containerPorts are floor-checked.
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        exposedPorts: [80],
+        ports: [{ containerPort: 8080 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.not.equal(true)
+      expect(start.called).to.equal(true)
+    })
+
+    it('still rejects a low containerPort in `ports` even when exposedPorts is high', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        exposedPorts: [8080],
+        ports: [{ containerPort: 80 }],
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('below 1024')
+      expect(start.called).to.equal(false)
+    })
+  })
+
+  describe('serviceRestart ports & metadata', () => {
+    const restartedJob: Record<string, unknown>[] = [
+      { serviceId: 'svc-1', status: 45, statusText: '', endpoints: [], payment: {} }
+    ]
+
+    it('forwards `ports` and `metadata` in REUSE mode without flipping to RESPEC', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        // No image/spec fields → must stay REUSE even though ports+metadata are present.
+        ports: [{ containerPort: 8080, hostPort: 30005 }],
+        metadata: { note: 'rebind' }
+      })
+      expect(restart.firstCallArgs()[4]).to.deep.equal({
+        ports: [{ containerPort: 8080, hostPort: 30005 }],
+        metadata: { note: 'rebind' }
+      })
+      const body = parse(result) as {
+        result: { mode: string; portsChanged: boolean; metadataChanged: boolean }
+      }
+      expect(body.result.mode).to.equal('REUSE')
+      expect(body.result.portsChanged).to.equal(true)
+      expect(body.result.metadataChanged).to.equal(true)
+    })
+
+    it('forwards an explicit `ports: []` (replace-with-none) but omits ports when not supplied', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+
+      await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        ports: []
+      })
+      // [] must be forwarded verbatim — the tri-state the ocean.js PR calls out.
+      expect(restart.firstCallArgs()[4]).to.deep.equal({ ports: [] })
+
+      restart.calls.length = 0
+      const bounce = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1'
+      })
+      // Omitted → a true no-arg REUSE (undefined params), not `{ ports: ... }`.
+      expect(restart.firstCallArgs()[4]).to.equal(undefined)
+      const body = parse(bounce) as { result: { portsChanged: boolean } }
+      expect(body.result.portsChanged).to.equal(false)
+    })
+
+    it('forwards `metadata` on its own (REUSE + metadata only still sends a body)', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        metadata: { tier: 'gold' }
+      })
+      expect(restart.firstCallArgs()[4]).to.deep.equal({ metadata: { tier: 'gold' } })
+      const body = parse(result) as {
+        result: { mode: string; metadataChanged: boolean }
+      }
+      expect(body.result.mode).to.equal('REUSE')
+      expect(body.result.metadataChanged).to.equal(true)
+    })
+
+    it('rejects a `ports` entry with containerPort < 1024 on restart', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        ports: [{ containerPort: 443 }]
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('below 1024')
+      expect(restart.called).to.equal(false)
+    })
+
+    it('never puts `exposedPorts` on the wire even if a caller forces it', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+      await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        exposedPorts: [8080],
+        ports: [{ containerPort: 8080 }]
+      } as Record<string, unknown>)
+      const sent = restart.firstCallArgs()[4] as Record<string, unknown>
+      expect(sent).to.not.have.property('exposedPorts')
+      expect(sent.ports).to.deep.equal([{ containerPort: 8080 }])
+    })
+
+    it('ignores `exposedPorts` entirely on restart (no params, no low-port rejection)', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+      // exposedPorts is a start-only field; on restart the handler never reads it, so even a
+      // privileged value must neither reach the wire nor trip the <1024 guard.
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        exposedPorts: [80]
+      } as Record<string, unknown>)
+      expect(result.isError).to.not.equal(true)
+      expect(restart.firstCallArgs()[4]).to.equal(undefined)
+    })
+
+    it('merges ports/metadata into the RESPEC body and reports mode RESPEC', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        image: 'nginx',
+        tag: '1.27',
+        ports: [{ containerPort: 8080, hostPort: 30005 }],
+        metadata: { note: 'respec' }
+      })
+      expect(restart.firstCallArgs()[4]).to.deep.equal({
+        image: 'nginx',
+        tag: '1.27',
+        ports: [{ containerPort: 8080, hostPort: 30005 }],
+        metadata: { note: 'respec' }
+      })
+      const body = parse(result) as { result: { mode: string } }
+      expect(body.result.mode).to.equal('RESPEC')
+    })
+
+    it('rejects a duplicate containerPort before any node call', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        ports: [{ containerPort: 8080 }, { containerPort: 8080 }]
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Duplicate containerPort')
+      expect(restart.called).to.equal(false)
+    })
+
+    it('rejects a duplicate pinned hostPort before any node call', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart')
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        ports: [
+          { containerPort: 8080, hostPort: 30005 },
+          { containerPort: 8081, hostPort: 30005 }
+        ]
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Duplicate pinned hostPort')
+      expect(restart.called).to.equal(false)
+    })
+
+    it('rejects more than 64 ports entries before any node call', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart')
+      const handlers = registerAndCollect(nodeClient)
+      const ports = Array.from({ length: 65 }, (_, i) => ({ containerPort: 2000 + i }))
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        ports
+      })
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('Too many ports')
+      expect(restart.called).to.equal(false)
+    })
+  })
+
   describe('serviceRestart RESPEC guard', () => {
     it('rejects dockerCmd without image, explaining REUSE vs RESPEC', async () => {
       const nodeClient = new NodeClient()
@@ -498,6 +1085,54 @@ describe('registerServiceTools', () => {
       expect(byId.get('no-price')!.mismatchReason).to.contain('no fee schedule')
       expect(byId.get('no-capacity')!.mismatchReason).to.contain('cpu: need 2, have 0')
       expect(body.result.eligibleCount).to.equal(1)
+    })
+
+    it('surfaces serviceOnDemand when present and omits it when absent', async () => {
+      const nodeClient = new NodeClient()
+      stub(
+        nodeClient,
+        'getComputeEnvironments',
+        resolves([
+          env({
+            id: 'with-sod',
+            serviceOnDemand: {
+              nodeHost: 'node.example',
+              hostPortRange: [30000, 30100],
+              usedHostPorts: [30000, 30001],
+              maxPortsPerService: 5
+            }
+          }),
+          env({ id: 'no-sod' })
+        ])
+      )
+      const handlers = registerAndCollect(nodeClient)
+      const body = parse(
+        await handlers.get('findServiceEnvironments')!({
+          nodeId: NODE_ID,
+          chainId: 8453,
+          token: TOKEN
+        })
+      ) as {
+        result: {
+          environments: {
+            id: string
+            serviceOnDemand?: {
+              nodeHost: string
+              hostPortRange: [number, number]
+              usedHostPorts: number[]
+              maxPortsPerService: number
+            }
+          }[]
+        }
+      }
+      const byId = new Map(body.result.environments.map((e) => [e.id, e]))
+      expect(byId.get('with-sod')!.serviceOnDemand).to.deep.equal({
+        nodeHost: 'node.example',
+        hostPortRange: [30000, 30100],
+        usedHostPorts: [30000, 30001],
+        maxPortsPerService: 5
+      })
+      expect(byId.get('no-sod')!).to.not.have.property('serviceOnDemand')
     })
 
     it('matches the fee token case-insensitively when filtering', async () => {
@@ -834,5 +1469,38 @@ describe('serviceEscrowGate', () => {
       runPreflight: () => Promise.resolve(preflightResult(false))
     })
     expect(gate).to.equal(undefined)
+  })
+})
+
+describe('serviceContainerSpecSchema: ports & metadata validation', () => {
+  const spec = z.object(serviceContainerSpecSchema)
+
+  it('accepts a valid ports + metadata spec', () => {
+    const r = spec.safeParse({
+      ports: [{ containerPort: 8080, hostPort: 30005 }, { containerPort: 8081 }],
+      metadata: { env: 'staging', replicas: 2, pinned: true }
+    })
+    expect(r.success).to.equal(true)
+  })
+
+  it('rejects a non-integer or out-of-range port', () => {
+    expect(spec.safeParse({ ports: [{ containerPort: 8080.5 }] }).success).to.equal(false)
+    expect(spec.safeParse({ ports: [{ containerPort: 70000 }] }).success).to.equal(false)
+    expect(
+      spec.safeParse({ ports: [{ containerPort: 8080, hostPort: 70000 }] }).success
+    ).to.equal(false)
+  })
+
+  it('rejects a ports entry missing containerPort', () => {
+    expect(spec.safeParse({ ports: [{ hostPort: 30005 }] }).success).to.equal(false)
+  })
+
+  it('rejects a non-scalar metadata value', () => {
+    expect(spec.safeParse({ metadata: { nested: { a: 1 } } }).success).to.equal(false)
+    expect(spec.safeParse({ metadata: { bad: null } }).success).to.equal(false)
+  })
+
+  it('treats both fields as optional', () => {
+    expect(spec.safeParse({}).success).to.equal(true)
   })
 })
