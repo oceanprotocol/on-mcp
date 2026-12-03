@@ -270,6 +270,9 @@ const DECORATED_JOB_FIELDS = [
   'updatedAt',
   'duration',
   'exposedPorts',
+  // Host ports the caller PINNED, keyed by containerPort (string). Only pinned entries appear;
+  // auto-allocated ports are absent here — the RESOLVED host ports live in `endpoints`.
+  'requestedHostPorts',
   'endpoints',
   'resources',
   'payment',

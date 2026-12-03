@@ -139,6 +139,41 @@ a private address; both are legitimate, so hand the URL over as returned. If it 
 resolve for you, either the operator has not configured \`nodeHost\` or you are outside the
 network that node serves — both are for the operator to fix, not something to work around here.
 
+### Ports: auto-allocate by default, or pin a host port
+
+Pass exposed ports as \`ports: [{ containerPort, hostPort? }]\` on \`serviceStart\`/\`serviceRestart\`:
+
+- **Auto-allocate (default)** — omit \`hostPort\` (or omit \`ports\` entirely). The node picks a free
+  host port from its \`hostPortRange\`. This is the legacy behaviour and needs no port discovery.
+- **Pin a host port** — set \`hostPort\`. First read \`findServiceEnvironments\` →
+  \`env.serviceOnDemand.{nodeHost, hostPortRange, usedHostPorts, maxPortsPerService}\`, pick a value
+  **inside \`hostPortRange\`** that is **not in \`usedHostPorts\`**, and pass at most
+  \`maxPortsPerService\` entries. That snapshot is **best-effort** — a port can be claimed between
+  your read and the start — so the node remains the authoritative validator and can still reject an
+  out-of-range or taken port. ⚠️ Host-port allocation happens **after** the payment is claimed in the
+  start lifecycle, so a pinned port that **loses the race** (taken between your read and the start)
+  can fail the service **after it was charged**, with no refund. **Prefer auto-allocation (omit
+  \`hostPort\`) when charge-safety matters** — pin only when a fixed port is genuinely required, and
+  pick one well clear of \`usedHostPorts\`. Resolved host ports always come back in
+  \`endpoints[].url\`; the ports you explicitly pinned are echoed on \`requestedHostPorts\`
+  (keyed by \`containerPort\`).
+
+\`ports\` **vs** the legacy \`exposedPorts\`: on \`serviceStart\`, prefer \`ports\` — when both are sent
+the node lets \`ports\` **supersede** \`exposedPorts\`. On \`serviceRestart\` only \`ports\` is honored
+(never \`exposedPorts\`), and like \`metadata\` it is **independent of REUSE/RESPEC**: omitting it keeps
+the current ports, an explicit \`ports: []\` replaces them with none, and neither forces RESPEC.
+In-container ports must still be **≥ 1024** (the \`CapDrop: ['ALL']\` rule above).
+
+### metadata: plaintext labels, NOT a secret store
+
+\`metadata\` is a free-form map of \`string | number | boolean\` labels attached to the job. Unlike
+\`userData\` — which the node ECIES-encrypts and strips from every response — \`metadata\` is stored
+and returned **in plaintext**, surfaced on the \`ServiceJob\`, and visible to **every consumer on the
+node** via the node-wide \`getServices\` listing (it is not stripped there). ⚠️ **Never put secrets,
+tokens or credentials in \`metadata\`** — it is strictly more exposed than \`userData\`. Like \`ports\`,
+on \`serviceRestart\` it is **independent of REUSE/RESPEC**: supplying it **replaces** the stored
+metadata, omitting it keeps the current, and it never forces RESPEC.
+
 ### Recommended flow
 
 1. \`findServiceNodes\` / \`findServiceEnvironments\` → a service-capable env with pricing and capacity
