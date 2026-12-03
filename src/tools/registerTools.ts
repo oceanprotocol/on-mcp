@@ -256,50 +256,8 @@ export function registerTools({
     }
   )
 
-  server.registerTool(
-    'ocean_resolve_ddo',
-    {
-      title: 'Resolve DDO via ocean.js',
-      description: 'Resolves an asset DID using @oceanprotocol/lib Aquarius client.',
-      inputSchema: {
-        did: z.string().describe('Asset DID')
-      }
-    },
-    async ({ did }) => {
-      try {
-        const result = await oceanLibClient.resolveDdo(did)
-        return textContent(toPrettyJson(result))
-      } catch (error) {
-        return {
-          ...textContent(stringifyError(error)),
-          isError: true
-        }
-      }
-    }
-  )
-
-  server.registerTool(
-    'ocean_query_assets',
-    {
-      title: 'Query assets via ocean.js',
-      description: 'Searches assets using @oceanprotocol/lib Aquarius querySearch API.',
-      inputSchema: {
-        query: z
-          .record(z.string(), z.unknown())
-          .describe('Aquarius query object with at least a "query" field.')
-      }
-    },
-    async ({ query }) => {
-      try {
-        const result = await oceanLibClient.queryAssets(query as any)
-        return textContent(toPrettyJson(result))
-      } catch (error) {
-        return {
-          ...textContent(stringifyError(error)),
-          isError: true
-        }
-      }
-    }
-  )
+  // NOTE: `ocean_resolve_ddo` / `ocean_query_assets` (ocean.js Aquarius client) were removed here:
+  // ocean.js v11 dropped the Aquarius service. Live DID resolution goes through the node/P2P path
+  // (`resolveDdo` via NodeClient). Reinstate over the node if a direct DDO-query tool is wanted.
     */
 }

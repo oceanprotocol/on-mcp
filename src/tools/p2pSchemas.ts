@@ -30,7 +30,9 @@ Build **one string with no separators** (same as BaseProvider \`getSignature\` i
 
 \`protocolCommand\` must be the exact command string for this call (see PROTOCOL_COMMANDS in @oceanprotocol/lib), e.g. \`${PROTOCOL_COMMANDS.COMPUTE_START}\` for paid compute start.
 
-\`issuerPeerId\` is **empty (\`''\`) for every command except \`${PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN}\`**, where it is the target node's libp2p peerId (the \`id\` field from **node_status**). Getting this wrong yields a signature the node rejects — with an empty suffix the string is identical to the pre-v9 form, so only token minting is affected.
+\`issuerPeerId\` is the **target node's libp2p peerId** (the \`id\` field from **node_status**) and is appended for **every signed command** (ocean.js v11, anti-replay: a signature made for one node cannot be replayed against another). Omitting it yields a signature the node rejects. When you pass identity as a \`privateKey\`/\`authToken\` the MCP tools derive and append the peerId for you; **only a hand-built \`completeSignature\` must append it itself** (use the target node's \`id\` from **node_status**).
+
+> **create_auth_token is a special case.** Its v11 signed message carries an extra scoped-token suffix (\`|v:…|aud:…|cmd:…|exp:…\`) and a required \`validUntil\`. **Do not hand-build it** — call the \`create_auth_token\` tool (ephemeral or your own key) or mint a JWT in the dashboard, then pass the result as \`authToken\`.
 
 ### Nonce workflow
 1. Call **getNonce** with the same target node and your **consumerAddress**.
@@ -60,7 +62,7 @@ If you reimplement signing without ocean.js, your wallet must produce the same E
 | uploadPersistentStorageFile | \`${PROTOCOL_COMMANDS.PERSISTENT_STORAGE_UPLOAD_FILE}\` |
 | encrypt (p2p_encrypt) | \`${PROTOCOL_COMMANDS.ENCRYPT}\` |
 | download_asset_file | \`${PROTOCOL_COMMANDS.DOWNLOAD}\` |
-| create_auth_token | \`${PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN}\` — **append the node peerId** to the signed message (see above) |
+| create_auth_token | \`${PROTOCOL_COMMANDS.CREATE_AUTH_TOKEN}\` — **use the \`create_auth_token\` tool, do not hand-build** (v2 scoped-token message + required validUntil; see above) |
 | serviceStart | \`${PROTOCOL_COMMANDS.SERVICE_START}\` |
 | serviceStatus | \`${PROTOCOL_COMMANDS.SERVICE_GET_STATUS}\` |
 | getServices | \`${PROTOCOL_COMMANDS.SERVICE_LIST}\` |

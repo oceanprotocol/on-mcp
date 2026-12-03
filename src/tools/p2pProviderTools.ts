@@ -121,6 +121,48 @@ async function escrowPreflightGate(
   return undefined
 }
 
+// ── Auth-token lifetime bounds (ocean.js v11 scoped tokens) ────────────────────────────────────
+/** Default token lifetime when the caller gives no `ttlSeconds`. */
+const DEFAULT_TOKEN_TTL_SECONDS = 86_400 // 24h
+/** Client-side hard ceiling, used when the node advertises no `maxTokenLifetime`. */
+const MAX_TOKEN_TTL_SECONDS = 7 * 86_400 // 7d
+/** Shaved off the node cap so an at-cap token isn't rejected by a node whose clock runs ahead. */
+const CLOCK_SKEW_MARGIN_SECONDS = 60
+
+/**
+ * Turn a mint error into an agent-safe message. Two jobs:
+ *  1. Never surface the lib's "Pass { allowUnverifiedIssuer: true } to override (insecure)" hint —
+ *     echoing it to an autonomous agent coaches it into disabling the OJ-03 node-identity check.
+ *  2. On the private-key path, never echo text that could embed the pasted key: map the few
+ *     key-free, actionable lib errors to fixed strings and fall back to a generic message.
+ */
+function sanitizeMintError(
+  error: unknown,
+  opts: { hasPrivateKey: boolean; privateKey?: string }
+): string {
+  const raw = error instanceof Error ? error.message : `${error}`
+  // Node identity could not be verified — state it neutrally, never the insecure override.
+  if (/allowUnverifiedIssuer|OJ-03|signedChallenge|issuer identity/i.test(raw)) {
+    return (
+      'The node did not prove control of its peerId, so its identity could not be verified; ' +
+      'not minting a token. The node may be unreachable, spoofed, or too old to support ' +
+      'identity verification.'
+    )
+  }
+  // Key-free, actionable lib errors are safe to relay even on the private-key path.
+  if (/validUntil|maxTokenLifetime/i.test(raw)) {
+    return "Requested token lifetime exceeds the node's maximum — retry with a smaller ttlSeconds."
+  }
+  if (/scope/i.test(raw)) {
+    return 'Invalid token scope — pass only known, scopable protocol commands, or omit scope.'
+  }
+  if (opts.hasPrivateKey) {
+    // Anything else on the key path: redact. Final guard against the key appearing verbatim.
+    return 'Failed to mint auth token from the provided private key (node unreachable or rejected the request)'
+  }
+  return raw
+}
+
 export function registerP2pProviderTools({
   server,
   nodeClient,
@@ -1294,7 +1336,9 @@ ${P2P_AUTH_SIGNING_POINTER}
 - **ephemeral: true** — server-generated throwaway key; the returned \`privateKey\` is shown so the user can keep or fund it (funded ephemeral = paid jobs).
 - **privateKey** — user's existing key (typically already funded). **Pasted keys transit the chat/LLM — testnet only.** Never echoed back.
 
-**Returns:** \`token\` (pass as \`authToken\` later), \`consumerAddress\`. For \`ephemeral\`, also \`privateKey\` + disclaimer.`,
+**Token expiry & scope (ocean.js v11):** every token is a **node-scoped v2 token** with a required expiry. By default it lives for 24h, clamped down to the node's advertised \`maxTokenLifetime\`; pass \`ttlSeconds\` to shorten it. Optionally restrict it to specific protocol commands with \`scope\` (e.g. just \`computeStart\`). Minting runs a node-identity challenge; only a legacy node that predates it needs \`allowUnverifiedIssuer: true\` (insecure — avoid).
+
+**Returns:** \`token\` (pass as \`authToken\` later), \`consumerAddress\`, \`validUntil\` (epoch ms), and \`scope\` when set. For \`ephemeral\`, also \`privateKey\` + disclaimer.`,
       inputSchema: {
         ...nodeTargetSchema,
         ephemeral: z
@@ -1306,16 +1350,82 @@ ${P2P_AUTH_SIGNING_POINTER}
           .optional()
           .describe(
             "User's own 0x-hex key. Testnet only — pasted keys transit the chat/LLM. Never echoed back."
+          ),
+        ttlSeconds: z
+          .number()
+          .int()
+          .positive()
+          .max(MAX_TOKEN_TTL_SECONDS)
+          .optional()
+          .describe(
+            `Token lifetime in seconds (default 86400 = 24h, hard ceiling ${MAX_TOKEN_TTL_SECONDS} = 7d). Clamped down to the node maxTokenLifetime.`
+          ),
+        scope: z
+          .array(z.string())
+          .min(1)
+          .max(32)
+          .optional()
+          .describe(
+            'Restrict the token to these protocol commands (PROTOCOL_COMMANDS values). Omit for any command; an empty array is rejected.'
+          ),
+        allowUnverifiedIssuer: z
+          .boolean()
+          .optional()
+          .describe(
+            'Legacy nodes only: skip the node-identity (OJ-03) check. Insecure — leave unset for v11 nodes.'
           )
       }
     },
-    async ({ nodeId, multiaddress, timeout, ephemeral, privateKey }) => {
+    async ({
+      nodeId,
+      multiaddress,
+      timeout,
+      ephemeral,
+      privateKey,
+      ttlSeconds,
+      scope,
+      allowUnverifiedIssuer
+    }) => {
       try {
         const sources = [ephemeral === true, !!privateKey].filter(Boolean).length
         if (sources !== 1) {
           throw new Error('Provide exactly one of: ephemeral or privateKey')
         }
         const node = parseNodeTarget(nodeId, multiaddress)
+
+        // ocean.js v11 requires an explicit validUntil (epoch ms) and rejects — does not clamp — a
+        // value over the node's maxTokenLifetime. Read the node's policy and bound the request to
+        // it. A policy lookup failure is non-fatal: when the node advertises no cap we fall back to
+        // the client-side hard ceiling (MAX_TOKEN_TTL_SECONDS), and generateAuthToken still surfaces
+        // the real unreachable/rejected error on the ephemeral path below.
+        let maxTokenLifetime: number | undefined
+        try {
+          const policy = await nodeClient.getNodeAuthTokenPolicy(node, timeoutMs(timeout))
+          maxTokenLifetime = policy?.maxTokenLifetime
+        } catch {
+          maxTokenLifetime = undefined
+        }
+        // Cap the request to our hard ceiling first (defends the no-policy / lookup-failed path
+        // against an unbounded lifetime), then to the node's advertised cap when it has one.
+        const requestedTtl = Math.min(
+          ttlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS,
+          MAX_TOKEN_TTL_SECONDS
+        )
+        let effectiveTtl = requestedTtl
+        // `!= null && > 0` so an absent cap OR a nonsensical advertised 0 both mean "no node cap".
+        if (maxTokenLifetime != null && maxTokenLifetime > 0) {
+          // Clamp a hair under the node cap: validUntil is computed here, several round-trips
+          // (nonce, OJ-03 challenge, mint) before the node checks it against its OWN clock. A
+          // token requested exactly at-cap can be rejected by a node whose clock runs ahead.
+          const cappedTtl = Math.max(maxTokenLifetime - CLOCK_SKEW_MARGIN_SECONDS, 1)
+          effectiveTtl = Math.min(requestedTtl, cappedTtl)
+        }
+        const validUntil = Date.now() + effectiveTtl * 1000
+        const tokenOptions = {
+          validUntil,
+          ...(scope && scope.length > 0 ? { scope } : {}),
+          ...(allowUnverifiedIssuer ? { allowUnverifiedIssuer: true } : {})
+        }
 
         if (privateKey) {
           let wallet: Wallet
@@ -1332,30 +1442,41 @@ ${P2P_AUTH_SIGNING_POINTER}
             token = await nodeClient.createAuthTokenWithSigner(
               node,
               wallet,
-              timeoutMs(timeout)
+              timeoutMs(timeout),
+              tokenOptions
             )
-          } catch {
-            // Never surface the underlying error on the user-key path — it could
-            // echo the supplied key. Return a safe, generic message instead.
-            throw new Error(
-              'Failed to mint auth token from the provided private key (node unreachable or rejected the request)'
-            )
+          } catch (error) {
+            // Never surface the raw error on the user-key path — it could echo the supplied key.
+            // sanitizeMintError relays only key-free, actionable messages and redacts the rest.
+            throw new Error(sanitizeMintError(error, { hasPrivateKey: true, privateKey }))
           }
           return commandResultPayload('create_auth_token', {
             token,
-            consumerAddress: wallet.address
+            consumerAddress: wallet.address,
+            validUntil,
+            ...(scope && scope.length > 0 ? { scope } : {})
           })
         }
 
         const ephemeralWallet = Wallet.createRandom()
-        const token = await nodeClient.createAuthTokenWithSigner(
-          node,
-          ephemeralWallet,
-          timeoutMs(timeout)
-        )
+        let token: string
+        try {
+          token = await nodeClient.createAuthTokenWithSigner(
+            node,
+            ephemeralWallet,
+            timeoutMs(timeout),
+            tokenOptions
+          )
+        } catch (error) {
+          // No user key on this path, but still strip the insecure "allowUnverifiedIssuer"
+          // coaching from the lib error before it reaches the agent.
+          throw new Error(sanitizeMintError(error, { hasPrivateKey: false }))
+        }
         return commandResultPayload('create_auth_token', {
           token,
           consumerAddress: ephemeralWallet.address,
+          validUntil,
+          ...(scope && scope.length > 0 ? { scope } : {}),
           privateKey: ephemeralWallet.privateKey,
           disclaimer: EPHEMERAL_CONSUMER_KEY_DISCLAIMER
         })
