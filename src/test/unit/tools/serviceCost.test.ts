@@ -15,7 +15,8 @@ import {
   parseUserData,
   resolveServiceResources,
   resourceMinimumWarnings,
-  resourceShortfallReason
+  resourceShortfallReason,
+  sanitizeListedServiceJob
 } from '../../../tools/serviceCost.js'
 
 const TOKEN_CHECKSUMMED = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
@@ -453,5 +454,173 @@ describe('decorateServiceJob', () => {
       job({ metadata: { tier: 'gold', replicas: 2 } } as never)
     )
     expect(d.metadata).to.deep.equal({ tier: 'gold', replicas: 2 })
+  })
+
+  it('passes readiness, imagePull and modelDownload through to the output', () => {
+    const readiness = {
+      state: 'ready',
+      engine: 'vllm',
+      readySince: 1735689600000,
+      lastCheckedAt: 1735689700000,
+      consecutiveFailures: 0,
+      httpStatus: 200,
+      probedUrl: 'http://node.example.com:31042/health'
+    }
+    const imagePull = {
+      phase: 'downloading',
+      downloadedBytes: 620,
+      totalBytes: 1000,
+      percent: 62,
+      layersTotal: 5,
+      layersDone: 3,
+      updatedAt: 1735689650000
+    }
+    const modelDownload = {
+      modelId: 'Qwen/Qwen2-0.5B',
+      downloadedBytes: 310,
+      totalBytes: 500,
+      percent: 62,
+      filesComplete: 2,
+      filesInFlight: 1,
+      filesTotal: 4,
+      updatedAt: 1735689660000
+    }
+    const d = decorateServiceJob(
+      job({ status: 40, readiness, imagePull, modelDownload } as never)
+    )
+    expect(d.readiness).to.deep.equal(readiness)
+    expect(d.imagePull).to.deep.equal(imagePull)
+    expect(d.modelDownload).to.deep.equal(modelDownload)
+  })
+
+  it('leaves output unchanged when readiness/progress fields are absent (whitelist guard)', () => {
+    const d = decorateServiceJob(job({ status: 40 }))
+    expect(d).to.not.have.property('readiness')
+    expect(d).to.not.have.property('imagePull')
+    expect(d).to.not.have.property('modelDownload')
+    expect(d.warnings).to.equal(undefined)
+  })
+
+  it('warns (exactly once) when a 40 Running job is not yet answering (readiness: waiting)', () => {
+    const d = decorateServiceJob(
+      job({ status: 40, readiness: { state: 'waiting', engine: 'vllm' } } as never)
+    )
+    expect(d.warnings).to.have.length(1)
+    expect(d.warnings?.join(' ')).to.contain('readiness: waiting')
+    expect(d.warnings?.join(' ')).to.contain('keep polling')
+  })
+
+  it('warns when a 40 Running job stopped answering (readiness: failing)', () => {
+    const d = decorateServiceJob(
+      job({ status: 40, readiness: { state: 'failing', engine: 'comfyui' } } as never)
+    )
+    expect(d.warnings?.join(' ')).to.contain('readiness: failing')
+  })
+
+  it('warns when a 40 Running job only returned an auth challenge (readiness: unknown)', () => {
+    // `unknown` says nothing about the workload behind the auth challenge, so it is "not confirmed
+    // serving" — the warning must fire, matching the docs that say to gate on state === 'ready'.
+    const d = decorateServiceJob(
+      job({ status: 40, readiness: { state: 'unknown', engine: 'generic' } } as never)
+    )
+    expect(d.warnings?.join(' ')).to.contain('readiness: unknown')
+  })
+
+  it('does NOT warn when a 40 Running job is ready', () => {
+    const d = decorateServiceJob(
+      job({ status: 40, readiness: { state: 'ready', engine: 'vllm' } } as never)
+    )
+    expect(d.warnings).to.equal(undefined)
+  })
+
+  it('does NOT fire the readiness warning off a non-40 status that happens to carry readiness', () => {
+    const d = decorateServiceJob(
+      job({ status: 11, readiness: { state: 'waiting', engine: 'generic' } } as never)
+    )
+    // No readiness warning at 11; and no 50/99 warnings either.
+    expect(d.warnings).to.equal(undefined)
+  })
+
+  it('does not throw and does not warn when readiness is absent/null at 40', () => {
+    // Defensive: an older node sends no readiness object at all.
+    expect(
+      decorateServiceJob(job({ status: 40, readiness: null } as never)).warnings
+    ).to.equal(undefined)
+    expect(decorateServiceJob(job({ status: 40 })).warnings).to.equal(undefined)
+  })
+})
+
+describe('sanitizeListedServiceJob', () => {
+  it('strips owner-only readiness and modelDownload subfields for node-wide listings', () => {
+    const d = decorateServiceJob(
+      job({
+        status: 40,
+        readiness: {
+          state: 'ready',
+          engine: 'vllm',
+          readySince: 1735689600000,
+          lastCheckedAt: 1735689700000,
+          consecutiveFailures: 2,
+          httpStatus: 200,
+          lastError: 'connect ECONNREFUSED 10.0.0.5:8000',
+          probedUrl: 'http://10.0.0.5:8000/health'
+        },
+        modelDownload: {
+          modelId: 'Qwen/Qwen2-0.5B',
+          downloadedBytes: 310,
+          totalBytes: 500,
+          percent: 62,
+          filesComplete: 2,
+          filesInFlight: 1,
+          filesTotal: 4,
+          updatedAt: 1735689660000
+        }
+      } as never)
+    )
+    const s = sanitizeListedServiceJob(d)
+    const r = s.readiness as unknown as Record<string, unknown>
+    // Sanitized subset survives.
+    expect(r.state).to.equal('ready')
+    expect(r.engine).to.equal('vllm')
+    expect(r.readySince).to.equal(1735689600000)
+    // Owner-only internals are gone.
+    for (const f of [
+      'lastCheckedAt',
+      'consecutiveFailures',
+      'httpStatus',
+      'lastError',
+      'probedUrl'
+    ]) {
+      expect(r).to.not.have.property(f)
+    }
+    const m = s.modelDownload as unknown as Record<string, unknown>
+    expect(m).to.not.have.property('modelId')
+    expect(m.percent).to.equal(62)
+    expect(m.filesComplete).to.equal(2)
+    // The node-controlled lastError free text must not survive anywhere in the listed payload.
+    expect(JSON.stringify(s)).to.not.contain('ECONNREFUSED')
+  })
+
+  it('does not mutate the input decorated job', () => {
+    const d = decorateServiceJob(
+      job({
+        status: 40,
+        readiness: {
+          state: 'ready',
+          engine: 'vllm',
+          lastError: 'boom',
+          probedUrl: 'http://x'
+        }
+      } as never)
+    )
+    sanitizeListedServiceJob(d)
+    // Original still carries the owner-only fields (serviceStatus relies on them).
+    expect((d.readiness as unknown as Record<string, unknown>).lastError).to.equal('boom')
+  })
+
+  it('is a no-op when readiness/modelDownload are absent', () => {
+    const s = sanitizeListedServiceJob(decorateServiceJob(job({ status: 40 })))
+    expect(s).to.not.have.property('readiness')
+    expect(s).to.not.have.property('modelDownload')
   })
 })
