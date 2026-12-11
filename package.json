@@ -33,7 +33,7 @@
     "changelog": "auto-changelog -p"
   },
   "dependencies": {
-    "@libp2p/peer-id": "^6.0.15",
+    "@libp2p/peer-id": "^6.0.19",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@multiformats/multiaddr": "^13.0.1",
     "@oceanprotocol/ddo-js": "^1.1.0",
