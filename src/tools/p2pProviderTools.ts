@@ -1,12 +1,18 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod/v4'
-import { DDO, ProviderInstance, PROTOCOL_COMMANDS } from '@oceanprotocol/lib'
+import {
+  DDO,
+  ProviderInstance,
+  PROTOCOL_COMMANDS,
+  amountToUnits
+} from '@oceanprotocol/lib'
 import { Wallet } from 'ethers'
 import { NodeClient } from '../clients/nodeClient.js'
 import type { EvmProviderRegistry } from '../evm/evmProviderRegistry.js'
 import { stringifyError, textContent, toCompactJson } from '../utils/format.js'
 import { decodeAuthTokenAddress } from '../utils/auth.js'
-import { commandResultPayload, toJsonFriendly } from './evmToolUtils.js'
+import { commandResultPayload, getVoidSigner, toJsonFriendly } from './evmToolUtils.js'
 import {
   DEFAULT_PARALLEL_JOBS,
   runEscrowPreflight,
@@ -25,6 +31,9 @@ import {
   P2P_AUTH_SIGNING_POINTER,
   P2P_PERSISTENT_STORAGE_POINTER,
   p2pAuthFieldSchemas,
+  packSelectionFieldSchemas,
+  escrowGateFieldSchemas,
+  bucketMountsFieldSchema,
   resolveAuth,
   timeoutMs
 } from './p2pSchemas.js'
@@ -34,6 +43,8 @@ type Params = {
   nodeClient: NodeClient
   /** Optional: when provided, computeStart runs an on-chain escrow preflight gate before starting. */
   evmRegistry?: EvmProviderRegistry
+  /** Test seam: override the paid-bucket escrow gate (defaults to the real `bucketEscrowGate`). */
+  bucketGate?: typeof bucketEscrowGate
 }
 
 /** Default byte cap for getComputeResult so an uncapped base64 blob can't flood the context. */
@@ -121,6 +132,167 @@ async function escrowPreflightGate(
   return undefined
 }
 
+/** Minimal shape read off a persistent-storage pack quote (`initializePersistentStoragePayment`). */
+type StoragePaymentQuote = {
+  escrowAddress?: string
+  payee?: string
+  token?: string
+  chainId?: number
+  amount?: string | number
+  minLockSeconds?: string | number
+}
+
+// HUMAN -> base units for a storage quote: the quote amount is human, the preflight compares on-chain
+// (base) units. A keyless VoidSigner is enough to read the token's decimals. Injectable for tests.
+function defaultQuoteAmountToBaseUnits(
+  evmRegistry: EvmProviderRegistry,
+  chainId: number,
+  payer: string,
+  token: string,
+  humanAmount: string
+): Promise<string | number | bigint> {
+  const signer = getVoidSigner(evmRegistry, chainId, payer) as never
+  return amountToUnits(signer, token, humanAmount)
+}
+
+/**
+ * Read-only escrow gate for a paid bucket create/pay, modelled on `escrowPreflightGate`. Takes the
+ * already-fetched pack quote (so it needs no auth of its own) and runs the shared preflight with
+ * `parallelJobs: 1` (a bucket is a single lock). The quote's `amount` is in HUMAN token units, but
+ * the shared preflight compares BASE units — so convert it with `amountToUnits` first (the opposite
+ * of the ocean.js/CLI escrow path, which passes the human amount straight through). `chainId`/`token`
+ * fall back to the request selection when the quote omits them (a quote missing both would otherwise
+ * silently no-op the gate). Returns an `isError` payload to block when escrow cannot back the purchase;
+ * `undefined` to proceed. Best-effort: any failure (no evmRegistry, RPC error, unresolved payer)
+ * proceeds and lets the node enforce payment.
+ */
+export async function bucketEscrowGate(params: {
+  evmRegistry: EvmProviderRegistry | undefined
+  command: string
+  payer: string | undefined
+  quote: StoragePaymentQuote
+  subsidyProviders?: string[]
+  skip?: boolean
+  // Request selection, used only as a fallback when the quote omits chainId/token.
+  fallbackChainId?: number
+  fallbackToken?: string
+  runPreflight?: typeof runEscrowPreflight
+  convertToBaseUnits?: typeof defaultQuoteAmountToBaseUnits
+}): Promise<{ content: { type: 'text'; text: string }[]; isError: true } | undefined> {
+  const { evmRegistry, command, payer, quote, subsidyProviders } = params
+  const runPreflight = params.runPreflight ?? runEscrowPreflight
+  const convertToBaseUnits = params.convertToBaseUnits ?? defaultQuoteAmountToBaseUnits
+  if (!evmRegistry || params.skip === true || !payer || !quote?.escrowAddress) {
+    return undefined
+  }
+  // A FREE pack (price 0) moves no funds: there is nothing to fund/authorize, so the escrow gate has
+  // nothing to check — proceed and let the node apply the free bucket. We key on `amount` (not `cost`)
+  // because that is the only field this gate reads, and the node rejects a PRICED pack whose amount
+  // rounds to 0 (400 at quote time), so `amount === 0` reliably means a genuinely free pack here.
+  if (Number(quote.amount) === 0) return undefined
+  try {
+    const chainId = Number(quote.chainId ?? params.fallbackChainId)
+    const token = String(quote.token ?? params.fallbackToken)
+    const minLockSeconds = Number(quote.minLockSeconds ?? 0)
+    const amountBase = await convertToBaseUnits(
+      evmRegistry,
+      chainId,
+      payer,
+      token,
+      String(quote.amount)
+    )
+    const payment: PaymentInfo = {
+      escrowAddress: String(quote.escrowAddress),
+      chainId,
+      payee: String(quote.payee),
+      token,
+      amount: String(amountBase),
+      minLockSeconds
+    }
+    const preflight = await runPreflight({
+      evmRegistry,
+      payer,
+      payment,
+      maxJobDuration: minLockSeconds,
+      parallelJobs: 1,
+      subsidyProviders,
+      caller: 'storage_gate'
+    })
+    if (!preflight.canStartThisJob && !preflight.payerFundingUncertain) {
+      return {
+        ...textContent(
+          toCompactJson({
+            command,
+            error: 'escrow_preflight_failed',
+            message:
+              'Escrow is not funded/authorized for this storage pack. Resolve it (dashboard Manage ' +
+              'escrow, or escrow_preflight with a privateKey for auto-fix) then retry. Pass ' +
+              'skipEscrowPreflight=true to bypass this gate.',
+            preflight: toJsonFriendly(preflight)
+          })
+        ),
+        isError: true as const
+      }
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+// Resolve the payer address from the request's auth token / completeSignature (best-effort).
+function resolvePayer(args: {
+  authToken?: string
+  completeSignature?: { consumerAddress?: string }
+}): string | undefined {
+  try {
+    if (args.authToken) return decodeAuthTokenAddress(args.authToken)
+  } catch {
+    return undefined
+  }
+  return args.completeSignature?.consumerAddress
+}
+
+const UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+function isUuidV4(value: string): boolean {
+  return UUID_V4_RE.test(value)
+}
+
+// A paid create is intended when ANY pack field is set to a non-empty value (an empty string is
+// treated as unset, so it can't silently drop subsidyProviders onto the free path).
+function isSet(v: string | number | undefined): boolean {
+  return v !== undefined && v !== ''
+}
+
+/**
+ * Render a bucket create/pay result. Echoes the effective `idempotencyKey` (so the agent can retry
+ * with the SAME key — the only way to avoid a double charge after a lost response), and when the node
+ * reports `pendingRecovery` (escrow charged but validity not finalized), attaches a structured
+ * `nextStep` telling the agent to finish with `payPersistentStorageBucket` and NEVER re-create.
+ */
+function renderBucketWriteResult(
+  command: string,
+  result: unknown,
+  idempotencyKey?: string
+) {
+  if (result && typeof result === 'object' && !Array.isArray(result)) {
+    const r = result as Record<string, unknown>
+    const augmented: Record<string, unknown> = { ...r }
+    if (idempotencyKey) augmented.idempotencyKey = idempotencyKey
+    if (r.pendingRecovery) {
+      const bucketId = (r.bucketId as string) ?? idempotencyKey
+      augmented.nextStep = {
+        action: 'payPersistentStorageBucket',
+        bucketId,
+        note: 'Escrow was charged but the bucket is not yet finalized. Call payPersistentStorageBucket with this bucketId to finish it. Do NOT create again — that would charge a second time.'
+      }
+    }
+    return commandResultPayload(command, augmented)
+  }
+  return commandResultPayload(command, result)
+}
+
 // ── Auth-token lifetime bounds (ocean.js v11 scoped tokens) ────────────────────────────────────
 /** Default token lifetime when the caller gives no `ttlSeconds`. */
 const DEFAULT_TOKEN_TTL_SECONDS = 86_400 // 24h
@@ -171,7 +343,8 @@ function sanitizeMintError(
 export function registerP2pProviderTools({
   server,
   nodeClient,
-  evmRegistry
+  evmRegistry,
+  bucketGate = bucketEscrowGate
 }: Params): void {
   server.registerTool(
     'mcp_server_peers',
@@ -674,7 +847,8 @@ ${P2P_AUTH_SIGNING_POINTER}
           .optional()
           .describe(
             'Skip the on-chain escrow funds/authorization gate (use when already provisioned). Default false.'
-          )
+          ),
+        ...bucketMountsFieldSchema
       }
     },
     async (args) => {
@@ -706,7 +880,8 @@ ${P2P_AUTH_SIGNING_POINTER}
             policyServer: args.policyServer,
             queueMaxWaitTime: args.queueMaxWaitTime,
             dockerRegistryAuth: args.dockerRegistryAuth as never,
-            subsidyProviders: args.subsidyProviders
+            subsidyProviders: args.subsidyProviders,
+            buckets: args.buckets as never
           }
         )
         return commandResultPayload('computeStart', result)
@@ -745,7 +920,8 @@ ${P2P_AUTH_SIGNING_POINTER}
         output: z.record(z.string(), z.unknown()).optional(),
         policyServer: z.record(z.string(), z.unknown()).optional(),
         queueMaxWaitTime: z.number().optional(),
-        dockerRegistryAuth: z.record(z.string(), z.unknown()).optional()
+        dockerRegistryAuth: z.record(z.string(), z.unknown()).optional(),
+        ...bucketMountsFieldSchema
       }
     },
     async (args) => {
@@ -769,7 +945,8 @@ ${P2P_AUTH_SIGNING_POINTER}
             output: args.output as never,
             policyServer: args.policyServer,
             queueMaxWaitTime: args.queueMaxWaitTime,
-            dockerRegistryAuth: args.dockerRegistryAuth as never
+            dockerRegistryAuth: args.dockerRegistryAuth as never,
+            buckets: args.buckets as never
           }
         )
         return commandResultPayload('freeComputeStart', result)
@@ -1002,18 +1179,60 @@ ${P2P_AUTH_SIGNING_POINTER}
       title: 'P2P create persistent storage bucket',
       description: `Creates a bucket (\`persistentStorageCreateBucket\`). Requires auth.
 
+**Free vs paid:** on a node whose \`status.persistentStorage.paid\` is true, a bucket must be bought as a **pack** — pass \`chainId\`/\`feeToken\`/\`packId\` (see \`listPersistentStoragePacks\`). This tool first quotes the pack (\`initializePersistentStoragePayment\`) and runs a **read-only escrow preflight**: if escrow is not funded/authorized it returns \`escrow_preflight_failed\` with what to fix (fund + authorize via the unsigned \`escrow_deposit\`/\`escrow_authorize\` txs, then retry) — it never signs. On a free node pass only \`accessLists\`/\`writeAccessLists\`.
+
+**Free & access-gated packs:** a pack whose \`price\` is \`0\` is FREE — no escrow is needed and the preflight is skipped. A pack may also carry an \`accessList\` (surfaced by \`listPersistentStoragePacks\` / node status): only an on-chain member of that access-list contract may buy it, enforced by the node (a non-member gets HTTP 403). Check a pack's \`accessList\` before offering it to the user so you don't attempt a purchase this address can't make.
+
+**Idempotency (paid):** a paid create ALWAYS uses an \`idempotencyKey\` (UUIDv4 = the bucketId); the node dedups on it, so a retry with the SAME key returns the existing bucket instead of charging again. **To be safe against a lost response, pass your own \`idempotencyKey\` and reuse it on retry** — if you omit it the node generates one and the result echoes it back as \`idempotencyKey\`, but a response that never arrives leaves you without it, so a blind retry would charge twice. If the result has \`pendingRecovery: true\` (or a \`nextStep\`), escrow was charged but validity wasn't finalized — finish with \`payPersistentStorageBucket\` using the returned \`bucketId\`; **never re-create**.
+
 ${P2P_PERSISTENT_STORAGE_POINTER}
 
 ${P2P_AUTH_SIGNING_POINTER}
 
-**Returns:** \`{ bucketId, owner, accessList }\` (shape per node / ocean.js).`,
+**Returns:** \`{ bucketId, owner, accessList, ... }\` (paid: also \`sizeGB\`, \`expiresAt\`, and \`pendingRecovery\` on partial failure).`,
       inputSchema: {
         ...nodeTargetSchema,
         ...p2pAuthFieldSchemas,
+        ...escrowGateFieldSchemas,
         accessLists: z
           .array(z.record(z.string(), z.unknown()))
           .optional()
-          .describe('Access list entries; forwarded as payload.accessLists.')
+          .describe('Read access list entries; forwarded as payload.accessLists.'),
+        writeAccessLists: z
+          .array(z.record(z.string(), z.unknown()))
+          .optional()
+          .describe(
+            'Read-write access list entries (write implies read); payload.writeAccessLists.'
+          ),
+        label: z.string().optional().describe('Optional human label for the bucket.'),
+        chainId: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe('Paid node: payment chain id (required with feeToken/packId).'),
+        feeToken: z
+          .string()
+          .optional()
+          .describe('Paid node: payment token address (required with chainId/packId).'),
+        packId: z
+          .string()
+          .optional()
+          .describe(
+            'Paid node: pack to buy (required to create on a node that charges).'
+          ),
+        subsidyProviders: z
+          .array(z.string())
+          .optional()
+          .describe(
+            'Optional subsidy-provider addresses that may sponsor the escrow lock.'
+          ),
+        idempotencyKey: z
+          .string()
+          .optional()
+          .describe(
+            'Optional UUIDv4 (becomes the bucketId) to make a paid create retry-safe.'
+          )
       }
     },
     async ({
@@ -1022,7 +1241,15 @@ ${P2P_AUTH_SIGNING_POINTER}
       timeout,
       authToken,
       completeSignature,
-      accessLists
+      accessLists,
+      writeAccessLists,
+      label,
+      chainId,
+      feeToken,
+      packId,
+      subsidyProviders,
+      idempotencyKey,
+      skipEscrowPreflight
     }) => {
       try {
         const auth = resolveAuth(authToken, completeSignature, {
@@ -1030,13 +1257,243 @@ ${P2P_AUTH_SIGNING_POINTER}
           command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_CREATE_BUCKET
         })
         const node = parseNodeTarget(nodeId, multiaddress)
+        const paid = isSet(packId) || isSet(feeToken) || isSet(chainId)
+        if (paid && !(isSet(packId) && isSet(feeToken) && isSet(chainId))) {
+          return {
+            ...textContent(
+              toCompactJson({
+                command: 'createPersistentStorageBucket',
+                error: 'invalid_request',
+                message:
+                  'Paid create needs chainId, feeToken and packId together (see listPersistentStoragePacks).'
+              })
+            ),
+            isError: true as const
+          }
+        }
+        // A paid create ALWAYS carries an idempotency key (= the bucketId) so the node dedups a
+        // retry instead of charging twice. If the caller supplies one it must be a UUIDv4; otherwise
+        // we generate one and echo it back (see the result below). A server-generated key cannot
+        // survive a fully-lost response, so the tool description tells callers to supply their own
+        // to be retry-safe across that case.
+        let effectiveKey = idempotencyKey
+        if (paid) {
+          if (effectiveKey !== undefined && !isUuidV4(effectiveKey)) {
+            return {
+              ...textContent(
+                toCompactJson({
+                  command: 'createPersistentStorageBucket',
+                  error: 'invalid_request',
+                  message: 'idempotencyKey must be a UUIDv4.'
+                })
+              ),
+              isError: true as const
+            }
+          }
+          if (effectiveKey === undefined) effectiveKey = randomUUID()
+          if (!skipEscrowPreflight) {
+            // Quote the pack (read-only), then gate on escrow readiness before the charging create.
+            const quote =
+              await nodeClient.initializePersistentStoragePayment<StoragePaymentQuote>(
+                node,
+                auth,
+                { chainId, feeToken, packId, subsidyProviders } as never,
+                undefined,
+                timeoutMs(timeout)
+              )
+            const gate = await bucketGate({
+              evmRegistry,
+              command: 'createPersistentStorageBucket',
+              payer: resolvePayer({ authToken, completeSignature }),
+              quote,
+              subsidyProviders,
+              fallbackChainId: chainId,
+              fallbackToken: feeToken
+            })
+            if (gate) return gate
+          }
+        }
+        const payload = {
+          accessLists: accessLists as never,
+          writeAccessLists: writeAccessLists as never,
+          label,
+          ...(paid ? { chainId, feeToken, packId, subsidyProviders } : {}),
+          ...(effectiveKey ? { idempotencyKey: effectiveKey } : {})
+        }
         const result = await nodeClient.createPersistentStorageBucket(
           node,
           auth,
-          { accessLists: accessLists as never },
+          payload as never,
           timeoutMs(timeout)
         )
-        return commandResultPayload('createPersistentStorageBucket', result)
+        return renderBucketWriteResult(
+          'createPersistentStorageBucket',
+          result,
+          effectiveKey
+        )
+      } catch (error) {
+        return { ...textContent(stringifyError(error)), isError: true }
+      }
+    }
+  )
+
+  server.registerTool(
+    'listPersistentStoragePacks',
+    {
+      title: 'P2P list paid storage packs',
+      description: `Lists the paid storage packs a node offers (\`persistentStorageListPacks\`). **Public — no auth.** Use before \`createPersistentStorageBucket\`/\`payPersistentStorageBucket\` to pick a \`chainId\`/\`feeToken\`/\`packId\`.
+
+${P2P_PERSISTENT_STORAGE_POINTER}
+
+**Returns:** \`{ packs: StoragePackOffer[], deleteGraceDays?, maxValidityDays? }\`. Pack prices are human token units. A pack with \`price: 0\` is FREE (no escrow). A pack with an \`accessList\` is restricted to on-chain members of that access-list contract — the node rejects a non-member (403), so check it before attempting a purchase.`,
+      inputSchema: {
+        ...nodeTargetSchema,
+        chainId: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe('Optional: only packs purchasable on this chain.')
+      }
+    },
+    async ({ nodeId, multiaddress, timeout, chainId }) => {
+      try {
+        const node = parseNodeTarget(nodeId, multiaddress)
+        const result = await nodeClient.listPersistentStoragePacks(
+          node,
+          chainId,
+          timeoutMs(timeout)
+        )
+        return commandResultPayload('listPersistentStoragePacks', result)
+      } catch (error) {
+        return { ...textContent(stringifyError(error)), isError: true }
+      }
+    }
+  )
+
+  server.registerTool(
+    'initializePersistentStoragePayment',
+    {
+      title: 'P2P quote a storage pack payment',
+      description: `Quotes the escrow payment for a pack (\`persistentStorageInitializePayment\`). Requires auth. Read-only — charges nothing. Omit \`bucketId\` for a new-bucket quote; pass it to quote a renewal/upgrade of an existing bucket.
+
+${P2P_PERSISTENT_STORAGE_POINTER}
+
+${P2P_AUTH_SIGNING_POINTER}
+
+**Returns:** \`{ packId, sizeGB, durationDays, chainId, token, escrowAddress, payee, cost, amount, minLockSeconds }\`. \`cost\`/\`amount\` are **human** token units (not wei) — fund + authorize escrow for \`amount\` before create/pay. \`subsidyProviders\` does not change the quote (the quote is the full pack price; sponsorship applies at settlement).`,
+      inputSchema: {
+        ...nodeTargetSchema,
+        ...p2pAuthFieldSchemas,
+        ...packSelectionFieldSchemas,
+        bucketId: z
+          .string()
+          .optional()
+          .describe(
+            'Existing bucket id for a renewal quote; omit for a new-bucket quote.'
+          )
+      }
+    },
+    async ({
+      nodeId,
+      multiaddress,
+      timeout,
+      authToken,
+      completeSignature,
+      chainId,
+      feeToken,
+      packId,
+      subsidyProviders,
+      bucketId
+    }) => {
+      try {
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT
+        })
+        const node = parseNodeTarget(nodeId, multiaddress)
+        const result = await nodeClient.initializePersistentStoragePayment(
+          node,
+          auth,
+          { chainId, feeToken, packId, subsidyProviders } as never,
+          bucketId,
+          timeoutMs(timeout)
+        )
+        return commandResultPayload('initializePersistentStoragePayment', result)
+      } catch (error) {
+        return { ...textContent(stringifyError(error)), isError: true }
+      }
+    }
+  )
+
+  server.registerTool(
+    'payPersistentStorageBucket',
+    {
+      title: 'P2P pay (renew/upgrade) a storage bucket',
+      description: `Pays for a bucket again (\`persistentStoragePayBucket\`) to renew, upgrade (same-or-larger pack), or finish a \`pendingRecovery\` bucket. Requires auth (owner only). Quotes the pack, runs the **read-only escrow preflight** (returns \`escrow_preflight_failed\` with the fix when escrow can't back it), then settles.
+
+${P2P_PERSISTENT_STORAGE_POINTER}
+
+${P2P_AUTH_SIGNING_POINTER}
+
+**Returns:** the updated bucket (paid: \`sizeGB\`, \`expiresAt\`; \`pendingRecovery\` on partial failure — retry this tool, never re-create).`,
+      inputSchema: {
+        ...nodeTargetSchema,
+        ...p2pAuthFieldSchemas,
+        ...packSelectionFieldSchemas,
+        ...escrowGateFieldSchemas,
+        bucketId: z.string().describe('Id of the bucket to pay for.')
+      }
+    },
+    async ({
+      nodeId,
+      multiaddress,
+      timeout,
+      authToken,
+      completeSignature,
+      chainId,
+      feeToken,
+      packId,
+      subsidyProviders,
+      bucketId,
+      skipEscrowPreflight
+    }) => {
+      try {
+        const auth = resolveAuth(authToken, completeSignature, {
+          nodePeerId: nodeId,
+          command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_PAY_BUCKET
+        })
+        const node = parseNodeTarget(nodeId, multiaddress)
+        const selection = { chainId, feeToken, packId, subsidyProviders }
+        if (!skipEscrowPreflight) {
+          // Quote this bucket's renewal/recovery (read-only), then gate on escrow readiness.
+          const quote =
+            await nodeClient.initializePersistentStoragePayment<StoragePaymentQuote>(
+              node,
+              auth,
+              selection as never,
+              bucketId,
+              timeoutMs(timeout)
+            )
+          const gate = await bucketGate({
+            evmRegistry,
+            command: 'payPersistentStorageBucket',
+            payer: resolvePayer({ authToken, completeSignature }),
+            quote,
+            subsidyProviders,
+            fallbackChainId: chainId,
+            fallbackToken: feeToken
+          })
+          if (gate) return gate
+        }
+        const result = await nodeClient.payPersistentStorageBucket(
+          node,
+          auth,
+          bucketId,
+          selection as never,
+          timeoutMs(timeout)
+        )
+        return renderBucketWriteResult('payPersistentStorageBucket', result)
       } catch (error) {
         return { ...textContent(stringifyError(error)), isError: true }
       }

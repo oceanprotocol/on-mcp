@@ -300,6 +300,46 @@ describe('registerServiceTools', () => {
       expect(sent.ports).to.deep.equal([{ containerPort: 8080, hostPort: 30001 }])
     })
 
+    it('forwards user-mounted `buckets` when supplied (ocean-node #1679)', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN },
+        buckets: [{ bucketId: 'b-ro' }, { bucketId: 'b-rw', mode: 'rw' }]
+      })
+      const sent = start.firstCallArgs()[2] as Record<string, unknown>
+      expect(sent.buckets).to.deep.equal([
+        { bucketId: 'b-ro' },
+        { bucketId: 'b-rw', mode: 'rw' }
+      ])
+    })
+
+    it('omits `buckets` when not supplied', async () => {
+      const nodeClient = new NodeClient()
+      stub(nodeClient, 'getComputeEnvironments', resolves([env()]))
+      const start = stub(nodeClient, 'serviceStart', resolves(startedJob))
+      const handlers = registerAndCollect(nodeClient)
+      await handlers.get('serviceStart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        environment: 'env-1',
+        image: 'nginx',
+        tag: 'latest',
+        duration: 600,
+        payment: { chainId: 8453, token: TOKEN }
+      })
+      const sent = start.firstCallArgs()[2] as Record<string, unknown>
+      expect(sent).to.not.have.property('buckets')
+    })
+
     it('rejects a `ports` entry with containerPort < 1024 before charging', async () => {
       const nodeClient = new NodeClient()
       const start = stub(nodeClient, 'serviceStart')
