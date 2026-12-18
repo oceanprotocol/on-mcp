@@ -21,7 +21,8 @@ import { escrowAutofix, escrowPreflight } from './metrics.js'
  * is not silently doubled for every auto-fixed user — and the before/after pair is itself the
  * "did auto-fix actually work" signal.
  */
-export type PreflightCaller = 'tool' | 'tool_recheck' | 'compute_gate' | 'service_gate'
+export type PreflightCaller =
+  'tool' | 'tool_recheck' | 'compute_gate' | 'service_gate' | 'storage_gate'
 
 type PreflightVerdict = {
   canStartThisJob: boolean

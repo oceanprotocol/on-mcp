@@ -224,6 +224,52 @@ export const p2pAuthFieldSchemas = {
     .describe('Pre-built signature object; omit authToken when using this.')
 }
 
+// Paid-storage pack selection, shared by initialize/pay and the paid create.
+export const packSelectionFieldSchemas = {
+  chainId: z.number().int().positive().describe('Payment chain id.'),
+  feeToken: z.string().describe('Payment token address (the pack group’s feeToken).'),
+  packId: z
+    .string()
+    .describe('Id of the pack to quote/buy (see listPersistentStoragePacks).'),
+  subsidyProviders: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'Optional subsidy-provider addresses that may (partly) sponsor the escrow lock.'
+    )
+}
+
+// User-mounted persistent-storage buckets (ocean-node #1679), shared by computeStart /
+// freeComputeStart / serviceStart. Each is bind-mounted at /data/persistentStorage/<bucketId>/.
+export const bucketMountsFieldSchema = {
+  buckets: z
+    .array(
+      z.object({
+        bucketId: z.string().describe('Id of a persistent-storage bucket to mount.'),
+        mode: z
+          .enum(['ro', 'rw'])
+          .optional()
+          .describe(
+            "Mount mode; 'ro' (default) or 'rw' (needs write access + node support)."
+          )
+      })
+    )
+    .optional()
+    .describe(
+      'Persistent-storage buckets to mount into the container at /data/persistentStorage/<bucketId>/.'
+    )
+}
+
+// Escrow-gate controls for the paid bucket tools (parity with compute/service).
+export const escrowGateFieldSchemas = {
+  skipEscrowPreflight: z
+    .boolean()
+    .optional()
+    .describe(
+      'Skip the read-only escrow preflight gate and let the node enforce payment.'
+    )
+}
+
 export function parseNodeTarget(
   nodeId: string | undefined,
   multiaddress: string[] | undefined

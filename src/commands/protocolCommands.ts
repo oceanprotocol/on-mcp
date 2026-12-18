@@ -41,7 +41,10 @@ export const PROTOCOL_COMMANDS = [
   'persistentStorageListFiles',
   'persistentStorageUploadFile',
   'persistentStorageGetFileObject',
-  'persistentStorageDeleteFile'
+  'persistentStorageDeleteFile',
+  'persistentStorageListPacks',
+  'persistentStorageInitializePayment',
+  'persistentStoragePayBucket'
 ] as const
 
 export type ProtocolCommand = (typeof PROTOCOL_COMMANDS)[number]
@@ -86,6 +89,9 @@ export const COMMAND_GROUPS: Record<string, ProtocolCommand[]> = {
   persistentStorage: [
     'persistentStorageCreateBucket',
     'persistentStorageGetBuckets',
+    'persistentStorageListPacks',
+    'persistentStorageInitializePayment',
+    'persistentStoragePayBucket',
     'persistentStorageListFiles',
     'persistentStorageUploadFile',
     'persistentStorageGetFileObject',

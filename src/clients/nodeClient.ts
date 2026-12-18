@@ -3,6 +3,7 @@ import {
   ProviderInstance,
   type AuthTokenOptions,
   type AuthTokenPolicy,
+  type BucketMount,
   type ComputeAlgorithm,
   type ComputeAsset,
   type ComputeJobMetadata,
@@ -14,6 +15,7 @@ import {
   type NodeMetricsSnapshot,
   type NodeMetricsHistoryResult,
   type PersistentStorageCreateBucketRequest,
+  type PersistentStoragePackSelection,
   type ServiceJob,
   type ServiceJobListed,
   type ServiceListFilters,
@@ -328,6 +330,8 @@ export class NodeClient {
       // Consumer-selected subsidy providers (tri-state): omit = node default, [] = none,
       // populated = only these. See ocean-node #1485.
       subsidyProviders?: string[]
+      // User-mounted persistent-storage buckets (ocean-node #1679).
+      buckets?: BucketMount[]
     }
   ): Promise<T> {
     try {
@@ -349,7 +353,8 @@ export class NodeClient {
         params.queueMaxWaitTime,
         params.dockerRegistryAuth,
         params.outputBucketId,
-        params.subsidyProviders
+        params.subsidyProviders,
+        params.buckets
       )) as T
     } catch (error) {
       const message = error instanceof Error ? error.message : `${error}`
@@ -372,6 +377,8 @@ export class NodeClient {
       policyServer?: unknown
       queueMaxWaitTime?: number
       dockerRegistryAuth?: dockerRegistryAuth
+      // User-mounted persistent-storage buckets (ocean-node #1679).
+      buckets?: BucketMount[]
     }
   ): Promise<T> {
     try {
@@ -388,7 +395,9 @@ export class NodeClient {
         params.policyServer,
         AbortSignal.timeout(timeout),
         params.queueMaxWaitTime,
-        params.dockerRegistryAuth
+        params.dockerRegistryAuth,
+        undefined, // outputBucketId (free compute does not take one here)
+        params.buckets
       )) as T
     } catch (error) {
       const message = error instanceof Error ? error.message : `${error}`
@@ -538,6 +547,68 @@ export class NodeClient {
     } catch (error) {
       const message = error instanceof Error ? error.message : `${error}`
       throw new Error(`P2P getPersistentStorageBuckets failed: ${message}`)
+    }
+  }
+
+  // Public read: the paid-storage pack catalogue a node offers (no auth). Optional chainId filter.
+  async listPersistentStoragePacks<T = unknown>(
+    node: NodeP2P,
+    chainId: number | undefined,
+    timeout: number
+  ): Promise<T> {
+    try {
+      return (await getP2p().listPersistentStoragePacks(
+        node,
+        chainId,
+        AbortSignal.timeout(timeout)
+      )) as T
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`P2P listPersistentStoragePacks failed: ${message}`)
+    }
+  }
+
+  // Read-only escrow quote for a pack (no charge). Omit bucketId for a new bucket; pass it to renew.
+  async initializePersistentStoragePayment<T = unknown>(
+    node: NodeP2P,
+    auth: SignerOrAuthTokenOrSignature,
+    selection: PersistentStoragePackSelection,
+    bucketId: string | undefined,
+    timeout: number
+  ): Promise<T> {
+    try {
+      return (await getP2p().initializePersistentStoragePayment(
+        node,
+        auth,
+        selection,
+        bucketId,
+        AbortSignal.timeout(timeout)
+      )) as T
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`P2P initializePersistentStoragePayment failed: ${message}`)
+    }
+  }
+
+  // Renew / upgrade / finish a pendingRecovery bucket by paying for a pack again (owner only).
+  async payPersistentStorageBucket<T = unknown>(
+    node: NodeP2P,
+    auth: SignerOrAuthTokenOrSignature,
+    bucketId: string,
+    selection: PersistentStoragePackSelection,
+    timeout: number
+  ): Promise<T> {
+    try {
+      return (await getP2p().payPersistentStorageBucket(
+        node,
+        auth,
+        bucketId,
+        selection,
+        AbortSignal.timeout(timeout)
+      )) as T
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`P2P payPersistentStorageBucket failed: ${message}`)
     }
   }
 

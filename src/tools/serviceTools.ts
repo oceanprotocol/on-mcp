@@ -35,6 +35,7 @@ import {
   p2pAuthFieldSchemas,
   parseNodeTarget,
   P2P_AUTH_SIGNING_POINTER,
+  bucketMountsFieldSchema,
   resolveAuth,
   timeoutMs
 } from './p2pSchemas.js'
@@ -878,7 +879,8 @@ ${P2P_AUTH_SIGNING_POINTER}
         skipEscrowPreflight: z
           .boolean()
           .optional()
-          .describe('Skip the on-chain escrow gate (use when already provisioned).')
+          .describe('Skip the on-chain escrow gate (use when already provisioned).'),
+        ...bucketMountsFieldSchema
       }
     },
     async (args) => {
@@ -1022,7 +1024,9 @@ ${P2P_AUTH_SIGNING_POINTER}
           payment: args.payment,
           // Tri-state subsidy-provider selection (ocean-node #1485). Only set the field when the
           // caller supplied it, so an omitted value keeps the node default (an explicit [] = none).
-          ...(args.subsidyProviders ? { subsidyProviders: args.subsidyProviders } : {})
+          ...(args.subsidyProviders ? { subsidyProviders: args.subsidyProviders } : {}),
+          // User-mounted persistent-storage buckets (ocean-node #1679), immutable across restart.
+          ...(args.buckets ? { buckets: args.buckets } : {})
         }
 
         const started = await nodeClient.serviceStart(node, auth, params, ms)
