@@ -484,6 +484,50 @@ describe('persistent-storage payment tools', () => {
     expect(create.called).to.equal(true)
   })
 
+  it('createPersistentStorageBucket with a completeSignature skips the quote/gate (one-shot credential)', async () => {
+    const nodeClient = new NodeClient()
+    const init = stub(nodeClient, 'initializePersistentStoragePayment')
+    const create = stub(nodeClient, 'createPersistentStorageBucket', () =>
+      Promise.resolve({ bucketId: UUID })
+    )
+    // A one-shot completeSignature is bound to the create command and its nonce is single-use, so
+    // it cannot authorize the read-only quote. The gate would block, but it must never be consulted:
+    // the paid create proceeds and the node enforces payment on the single create call.
+    const handlers = registerAndCollect(nodeClient, {}, BLOCK)
+    const res = await handlers.get('createPersistentStorageBucket')!({
+      nodeId: NODE_ID,
+      completeSignature: { consumerAddress: PAYER, nonce: '1', signature: '0xsig' },
+      chainId: 8453,
+      feeToken: TOKEN,
+      packId: 'medium'
+    })
+    expect(res.isError).to.not.equal(true)
+    expect(init.called).to.equal(false) // quote skipped
+    expect(create.called).to.equal(true)
+  })
+
+  it('createPersistentStorageBucket echoes the generated idempotencyKey on a create failure', async () => {
+    const nodeClient = new NodeClient()
+    stub(nodeClient, 'initializePersistentStoragePayment', () => Promise.resolve(QUOTE))
+    // Simulate a failure AFTER the node may have accepted the create (e.g. a timeout).
+    stub(nodeClient, 'createPersistentStorageBucket', () =>
+      Promise.reject(new Error('create boom'))
+    )
+    const handlers = registerAndCollect(nodeClient, undefined, PASS)
+    const res = await handlers.get('createPersistentStorageBucket')!({
+      nodeId: NODE_ID,
+      authToken: fakeAuthToken(),
+      chainId: 8453,
+      feeToken: TOKEN,
+      packId: 'medium'
+    })
+    expect(res.isError).to.equal(true)
+    // The caller MUST be able to retry with the SAME key to reach node dedup.
+    expect(parse(res).idempotencyKey).to.match(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+    )
+  })
+
   it('createPersistentStorageBucket surfaces a quote failure as isError, without charging', async () => {
     const nodeClient = new NodeClient()
     stub(nodeClient, 'initializePersistentStoragePayment', () =>

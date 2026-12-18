@@ -11,7 +11,7 @@ import { Wallet } from 'ethers'
 import { NodeClient } from '../clients/nodeClient.js'
 import type { EvmProviderRegistry } from '../evm/evmProviderRegistry.js'
 import { stringifyError, textContent, toCompactJson } from '../utils/format.js'
-import { decodeAuthTokenAddress } from '../utils/auth.js'
+import { checkAuthTokenUsable, decodeAuthTokenAddress } from '../utils/auth.js'
 import { commandResultPayload, getVoidSigner, toJsonFriendly } from './evmToolUtils.js'
 import {
   DEFAULT_PARALLEL_JOBS,
@@ -263,6 +263,26 @@ function isUuidV4(value: string): boolean {
 // treated as unset, so it can't silently drop subsidyProviders onto the free path).
 function isSet(v: string | number | undefined): boolean {
   return v !== undefined && v !== ''
+}
+
+// The escrow preflight runs a SECOND, read-only node call (the quote) with the SAME credential
+// that authorizes the create/pay. A one-shot completeSignature is bound to that one command and
+// its nonce is single-use, so it can authorize neither the quote nor the write that follows; a
+// scoped authToken that omits the initialize command is rejected the same way. In both cases the
+// preflight would fail a request the node would otherwise accept, so we skip it and let the node
+// enforce payment on the single write call. Returns true only for a credential the node will
+// accept for the initialize command: an authToken that is unscoped/legacy, or scoped to include it.
+function canRunEscrowPreflight(
+  authToken: string | undefined,
+  nodeId: string | undefined
+): boolean {
+  if (!isSet(authToken)) return false
+  return (
+    checkAuthTokenUsable(authToken as string, {
+      nodePeerId: nodeId ?? undefined,
+      command: PROTOCOL_COMMANDS.PERSISTENT_STORAGE_INITIALIZE_PAYMENT
+    }) === null
+  )
 }
 
 /**
@@ -1251,6 +1271,9 @@ ${P2P_AUTH_SIGNING_POINTER}
       idempotencyKey,
       skipEscrowPreflight
     }) => {
+      // Declared outside the try so the catch can echo it back: a create that failed AFTER the
+      // node accepted it must be retried with this SAME key to reach node dedup (see the catch).
+      let effectiveKey = idempotencyKey
       try {
         const auth = resolveAuth(authToken, completeSignature, {
           nodePeerId: nodeId,
@@ -1276,7 +1299,6 @@ ${P2P_AUTH_SIGNING_POINTER}
         // we generate one and echo it back (see the result below). A server-generated key cannot
         // survive a fully-lost response, so the tool description tells callers to supply their own
         // to be retry-safe across that case.
-        let effectiveKey = idempotencyKey
         if (paid) {
           if (effectiveKey !== undefined && !isUuidV4(effectiveKey)) {
             return {
@@ -1291,7 +1313,7 @@ ${P2P_AUTH_SIGNING_POINTER}
             }
           }
           if (effectiveKey === undefined) effectiveKey = randomUUID()
-          if (!skipEscrowPreflight) {
+          if (!skipEscrowPreflight && canRunEscrowPreflight(authToken, nodeId)) {
             // Quote the pack (read-only), then gate on escrow readiness before the charging create.
             const quote =
               await nodeClient.initializePersistentStoragePayment<StoragePaymentQuote>(
@@ -1332,7 +1354,21 @@ ${P2P_AUTH_SIGNING_POINTER}
           effectiveKey
         )
       } catch (error) {
-        return { ...textContent(stringifyError(error)), isError: true }
+        // Surface the effective idempotency key even on failure. If the create reached the node
+        // before the error (e.g. a timeout after the node accepted it), the caller MUST retry with
+        // this SAME key to hit node dedup instead of minting a second (double-charged) bucket.
+        // Harmless when the key was caller-supplied or the create never left the client.
+        return {
+          ...textContent(
+            toCompactJson({
+              command: 'createPersistentStorageBucket',
+              error: 'request_failed',
+              message: stringifyError(error),
+              ...(effectiveKey ? { idempotencyKey: effectiveKey } : {})
+            })
+          ),
+          isError: true as const
+        }
       }
     }
   )
@@ -1465,7 +1501,7 @@ ${P2P_AUTH_SIGNING_POINTER}
         })
         const node = parseNodeTarget(nodeId, multiaddress)
         const selection = { chainId, feeToken, packId, subsidyProviders }
-        if (!skipEscrowPreflight) {
+        if (!skipEscrowPreflight && canRunEscrowPreflight(authToken, nodeId)) {
           // Quote this bucket's renewal/recovery (read-only), then gate on escrow readiness.
           const quote =
             await nodeClient.initializePersistentStoragePayment<StoragePaymentQuote>(
