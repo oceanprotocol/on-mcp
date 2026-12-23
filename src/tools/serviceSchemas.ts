@@ -74,12 +74,29 @@ export const SERVICE_POLLING_GUIDE = `## After starting: poll to Running — do 
 | Status | Meaning | Action |
 |---|---|---|
 | 10 Starting · 11 Pulling image · 13 Building image · 20 Locking escrow · 30 Claiming payment · 45 Restarting | in flight | keep polling |
-| **40 Running** | up | report \`endpoints[].url\` |
+| **40 Running** | container up — but **check \`readiness.state\` before reporting endpoints** | see readiness table below |
 | **50 Stopping** | teardown in flight, **NOT an end state** | keep polling to 70 |
 | 70 Stopped · 75 Expired | end states | stop polling |
 | 12 Image pull FAILED · 14 Image build FAILED · 15 Image VULNERABLE · 99 Error | terminal failure | stop and report the reason |
 
 \`Error (99)\` and the two end states differ in money terms: an \`Error\` service still **holds its reservation** and can be restarted; only \`Expired (75)\` releases it.
+
+### \`40 Running\` ≠ serving — gate the endpoint on \`readiness.state\`
+\`40 Running\` only means the **container** started. A model server (vLLM / ComfyUI / llama.cpp) behind it can still be loading and will \`connection-refuse\` or \`503\`. When the node supports it, \`serviceStatus\` jobs carry a \`readiness\` object — **do not report \`endpoints[].url\` as usable until \`readiness.state === 'ready'\`:**
+
+| \`readiness.state\` | Meaning | Action |
+|---|---|---|
+| \`ready\` | answered the node's readiness probe — serving | report \`endpoints[].url\` |
+| \`waiting\` | not answering yet (normal warm-up) | keep polling |
+| \`failing\` | was ready, stopped answering | keep polling / investigate |
+| \`unknown\` | only an auth challenge seen — says nothing about the workload | treat as not-yet-ready; keep polling |
+
+\`readiness.engine\` names the probe profile (e.g. \`vllm\`, \`comfyui\`, \`generic\`). If no \`readiness\` is present, the node predates this feature — fall back to the old \`40 = report\` behaviour.
+
+### Progress during long waits — \`imagePull\` / \`modelDownload\`
+While a job sits in \`11 Pulling image\` or warms up at \`40\`, \`serviceStatus\` may carry byte-progress you can narrate instead of a blank wait:
+- \`imagePull\`: \`{ phase: downloading|extracting|complete, percent, downloadedBytes, totalBytes, layersDone, layersTotal, updatedAt }\` — Docker image layers.
+- \`modelDownload\`: \`{ percent?, downloadedBytes, totalBytes?, filesComplete, filesInFlight, filesTotal?, updatedAt }\` — model weights. Report e.g. "model 62% downloaded, keep polling".
 
 **Ports and charging.** A \`ports\` request that is invalid *locally* — an in-container port \`< 1024\`, a duplicate \`containerPort\`, a duplicate pinned \`hostPort\`, more than the local cap, or (when the env advertised \`serviceOnDemand\`) a pinned \`hostPort\` outside \`hostPortRange\` / more than \`maxPortsPerService\` — is rejected **before any node call**, so **nothing is locked or charged**. Past that, the node is authoritative: a pinned \`hostPort\` that passes the local checks but **loses the read→start race** (claimed by another service in between) is the node's to resolve, and because host-port allocation happens **after** the payment is claimed, such a service can fail (→ \`Error (99)\`) **after it was charged**. Prefer **auto-allocation** (omit \`hostPort\`) when charge-safety matters.`
 
@@ -141,7 +158,7 @@ export const SERVICE_PAYMENT_POINTER = `### Paying for a service — no server-s
 There is no \`initializeService\`: cost is client-**estimated** (\`estimateServiceCost\`) and node-enforced. Pipe that \`payment\` object into \`escrow_preflight\`, then \`serviceStart\`. Send \`payment.token\` **verbatim as the env advertised it** (matched case-sensitively) and never self-denominate the raw amount. Full caveats (min-duration floor, silent-0 pricing, hidden lock padding): resource **\`ocean://docs/service-payment\`**.`
 
 export const SERVICE_POLLING_POINTER = `### After starting: poll to Running
-\`serviceStart\`/\`serviceRestart\` return immediately with a \`serviceId\`. Poll \`serviceStatus\` every ~5–10s until it settles — **40 Running** → report \`endpoints[].url\`, and if a job has \`comfyMcpUrl\`, follow \`comfyMcpNote\`; **50 Stopping is NOT an end state** (keep polling to 70); \`12\`/\`14\`/\`15\`/\`99\` = terminal failure. Full status table: resource **\`ocean://docs/service-polling\`**.`
+\`serviceStart\`/\`serviceRestart\` return immediately with a \`serviceId\`. Poll \`serviceStatus\` every ~5–10s until it settles — at **40 Running**, cross-check \`readiness.state\` before reporting: only \`ready\` is serving, \`waiting\`/\`failing\`/\`unknown\` → keep polling. Then report \`endpoints[].url\`, and if a job has \`comfyMcpUrl\`, follow \`comfyMcpNote\`; **50 Stopping is NOT an end state** (keep polling to 70); \`12\`/\`14\`/\`15\`/\`99\` = terminal failure. \`imagePull\`/\`modelDownload\` give byte progress during long waits. Full status + readiness table: resource **\`ocean://docs/service-polling\`**.`
 
 export const SERVICE_RESTART_POINTER = `### Restart is atomic: REUSE or RESPEC
 No container params → **REUSE** the stored spec. **Any** of \`image\`/\`tag\`/\`checksum\`/\`dockerfile\`/\`dockerCmd\`/\`dockerEntrypoint\`/\`userData\` → **RESPEC**: \`image\` becomes mandatory and anything omitted is empty, not inherited (so re-send the full spec to change one field). Details + the secret-rotation recipe: resource **\`ocean://docs/service-restart\`**.`

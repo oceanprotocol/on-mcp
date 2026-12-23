@@ -4,7 +4,11 @@ import type {
   ComputeEnvironment,
   ComputeResource,
   ComputeResourceRequest,
+  ServiceImagePullProgress,
   ServiceJob,
+  ServiceJobListed,
+  ServiceModelDownload,
+  ServiceReadiness,
   ServiceTemplatePublic,
   UserConfigurableEnvVar
 } from '@oceanprotocol/lib'
@@ -244,6 +248,13 @@ export type DecoratedServiceJob = Record<string, unknown> & {
   paymentClaimed: boolean
   userDataKeys?: string[]
   warnings?: string[]
+  // Service readiness & startup-progress passthrough (`@oceanprotocol/lib` >= 10.2.0). The node
+  // emits these at runtime; they ride along when present. On the node-wide `SERVICE_LIST` the node
+  // strips the owner-only subfields (see `getServices` guidance), so a listing carries only the
+  // sanitized subset — the optional types below tolerate that narrower shape.
+  readiness?: ServiceReadiness
+  imagePull?: ServiceImagePullProgress
+  modelDownload?: ServiceModelDownload
 }
 
 /**
@@ -266,6 +277,9 @@ const DECORATED_JOB_FIELDS = [
   'dockerEntrypoint',
   'status',
   'statusText',
+  'readiness',
+  'imagePull',
+  'modelDownload',
   'dateCreated',
   'updatedAt',
   'duration',
@@ -287,7 +301,9 @@ const DECORATED_JOB_FIELDS = [
  * precondition for restart). Projects the node job onto a whitelist (see `DECORATED_JOB_FIELDS`)
  * rather than spreading it wholesale, to keep per-call payloads small.
  */
-export function decorateServiceJob(job: ServiceJob): DecoratedServiceJob {
+export function decorateServiceJob(
+  job: ServiceJob | ServiceJobListed
+): DecoratedServiceJob {
   const warnings: string[] = []
   if (job.status === 50) {
     warnings.push(
@@ -299,6 +315,28 @@ export function decorateServiceJob(job: ServiceJob): DecoratedServiceJob {
     warnings.push(
       'Error (99) still holds the paid resource reservation and is restartable — only Expired ' +
         '(75) releases it. Stopping does not refund.'
+    )
+  }
+  // `40 Running` only means the container started; a vLLM/ComfyUI/llama.cpp server behind it can
+  // still be warming up and will connection-refuse or 503. When the node reports readiness, correct
+  // an agent that would otherwise report the endpoint prematurely. Every non-`ready` state is "not
+  // confirmed serving", matching the docs' rule to gate on `state === 'ready'` — including `unknown`
+  // (only an auth challenge seen, says nothing about the workload). The states are listed
+  // explicitly, not `!== 'ready'`, so the value interpolated below is provably one of these known
+  // literals even if a buggy/hostile node sends arbitrary text (no free-text injection into the
+  // warning). Fires only at `40` so it never triggers during in-flight statuses (no readiness yet).
+  // Wording stays caller-neutral so it reads correctly on the node-wide `getServices` listing too.
+  if (
+    job.status === 40 &&
+    (job.readiness?.state === 'waiting' ||
+      job.readiness?.state === 'failing' ||
+      job.readiness?.state === 'unknown')
+  ) {
+    warnings.push(
+      `Container is Running (40) but the workload is not confirmed serving yet ` +
+        `(readiness: ${job.readiness.state}) — do not treat endpoints[].url as usable until ` +
+        `readiness.state is "ready"; keep polling. imagePull / modelDownload (when present) show ` +
+        `byte progress during warm-up.`
     )
   }
 
@@ -319,6 +357,46 @@ export function decorateServiceJob(job: ServiceJob): DecoratedServiceJob {
     paymentClaimed: Boolean(job.payment?.claimTx),
     ...(warnings.length ? { warnings } : {})
   }
+}
+
+/**
+ * Owner-only readiness subfields the node is expected to strip from the node-wide `SERVICE_LIST`
+ * (`getServices`). We also strip them here as defense-in-depth: `getServices` is authenticated but
+ * NOT owner-scoped, so in that listing NO job's owner-only internals should ever reach the caller.
+ * Enforcing it on-mcp-side means an older node (readiness is new in `@oceanprotocol/lib` 10.2.0), a
+ * regression, or a misconfigured/hostile node cannot leak one owner's probe internals — notably the
+ * node-controlled `readiness.lastError` free text (an internal-detail / cross-tenant prompt-injection
+ * vector) and `probedUrl` (internal host:port) — to another caller. Owner-scoped `serviceStatus`
+ * does NOT apply this: there the owner is legitimately shown their own service's internals.
+ */
+const OWNER_ONLY_READINESS_FIELDS = [
+  'lastCheckedAt',
+  'consecutiveFailures',
+  'httpStatus',
+  'lastError',
+  'probedUrl'
+] as const
+
+/**
+ * Return a copy of a decorated job with the owner-only readiness/modelDownload subfields removed,
+ * for the node-wide `getServices` listing only. Leaves the sanitized subset (`state`, `engine`,
+ * `readySince`, progress totals) intact and is a no-op when the fields are absent.
+ */
+export function sanitizeListedServiceJob(
+  decorated: DecoratedServiceJob
+): DecoratedServiceJob {
+  const out = { ...decorated }
+  if (out.readiness && typeof out.readiness === 'object') {
+    const readiness = { ...(out.readiness as unknown as Record<string, unknown>) }
+    for (const field of OWNER_ONLY_READINESS_FIELDS) delete readiness[field]
+    out.readiness = readiness as unknown as DecoratedServiceJob['readiness']
+  }
+  if (out.modelDownload && typeof out.modelDownload === 'object') {
+    const modelDownload = { ...(out.modelDownload as unknown as Record<string, unknown>) }
+    delete modelDownload.modelId
+    out.modelDownload = modelDownload as unknown as DecoratedServiceJob['modelDownload']
+  }
+  return out
 }
 
 /**
