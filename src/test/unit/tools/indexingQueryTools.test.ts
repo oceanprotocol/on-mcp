@@ -379,9 +379,33 @@ describe('boundQueryResult (pure)', () => {
     // 60 entries, ~50 KB each -> ~3 MB, over the 1 MB ceiling: must shrink below 100.
     const blob = 'x'.repeat(50_000)
     const r = { results: Array.from({ length: 60 }, () => ({ blob })), totalResults: 60 }
-    const out = boundQueryResult(r) as { results: unknown[]; truncated: boolean }
+    const out = boundQueryResult(r) as {
+      results: unknown[]
+      totalResults: number
+      truncated: boolean
+    }
     expect(out.truncated).to.equal(true)
     expect(out.results.length).to.be.lessThan(60)
+    // The real contract is the byte ceiling, not merely "fewer rows": the returned page must
+    // actually fit under MAX_RESULT_BYTES (a single halving to 30 rows would still be ~1.5 MB).
+    expect(Buffer.byteLength(JSON.stringify(out.results))).to.be.at.most(1_000_000)
+    expect(out.totalResults, 'the real total is preserved').to.equal(60)
+  })
+
+  it('drops a single oversized row to zero rather than return it unbounded', () => {
+    // One row alone exceeds the 1 MB ceiling; it cannot be halved to fit, so it must be removed.
+    const r = { results: [{ blob: 'x'.repeat(2_000_000) }], totalResults: 1 }
+    const out = boundQueryResult(r) as {
+      results: unknown[]
+      totalResults: number
+      truncated: boolean
+      returnedResults: number
+    }
+    expect(out.results.length).to.equal(0)
+    expect(out.truncated).to.equal(true)
+    expect(out.returnedResults).to.equal(0)
+    expect(out.totalResults, 'the real total is preserved').to.equal(1)
+    expect(Buffer.byteLength(JSON.stringify(out.results))).to.be.at.most(1_000_000)
   })
 
   it('returns a non-envelope value untouched', () => {

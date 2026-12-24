@@ -46,8 +46,10 @@ const MAX_RESULT_BYTES = 1_000_000
  * Defend against a node that ignores the requested page `size` and returns an oversized payload.
  * Caps the `results` array to MAX_PAGE_SIZE (the documented hard max — this also enforces it on the
  * raw-`query` path, which bypasses the Zod `size` cap) and, if the serialized page is still over
- * MAX_RESULT_BYTES, shrinks it further. `totalResults` is preserved and a `truncated` marker is
- * added when anything was dropped. A non-envelope value is returned unchanged.
+ * MAX_RESULT_BYTES, shrinks it further — down to and including zero rows, so a *single* oversized
+ * row (or the one row left after halving) cannot be serialized unbounded into the model's context.
+ * `totalResults` is preserved and a `truncated` marker is added when anything was dropped. A
+ * non-envelope value is returned unchanged.
  */
 export function boundQueryResult(result: unknown): unknown {
   if (
@@ -66,10 +68,14 @@ export function boundQueryResult(result: unknown): unknown {
   }
   try {
     while (
-      results.length > 1 &&
+      results.length > 0 &&
       Buffer.byteLength(JSON.stringify(results)) > MAX_RESULT_BYTES
     ) {
-      results = results.slice(0, Math.ceil(results.length / 2))
+      // Halve the page until it fits; when a single row still exceeds the ceiling, drop it entirely
+      // (to zero rows) rather than return it unbounded. `totalResults` below still reports the real
+      // count, and `truncated` tells the caller rows were removed.
+      results =
+        results.length === 1 ? [] : results.slice(0, Math.ceil(results.length / 2))
       truncated = true
     }
   } catch {
@@ -101,8 +107,12 @@ function cacheNode(chainId: number, node: NodeTarget): void {
   nodeCache.set(chainId, { node, expiresAt: Date.now() + NODE_CACHE_TTL_MS })
 }
 
-function evictNode(chainId: number): void {
-  nodeCache.delete(chainId)
+// Evict only when the cache still holds the very entry this request used (reference identity), so a
+// concurrent query on the same chain that has already installed a working replacement is not undone
+// by this one's failure. A different (or newer) entry is left in place.
+function evictNode(chainId: number, node: NodeTarget): void {
+  const entry = nodeCache.get(chainId)
+  if (entry && entry.node === node) nodeCache.delete(chainId)
 }
 
 /** Test-only: clear the module-global per-chain node cache between cases. */
@@ -202,9 +212,10 @@ async function runQuery<T>(
     if (!cached) cacheNode(discoveryChainId, node)
     return result
   } catch (firstError) {
-    // The cached/auto-discovered node failed to answer — drop it (it is never left cached) and try
-    // once more against a freshly discovered node.
-    evictNode(discoveryChainId)
+    // The cached/auto-discovered node failed to answer — drop it (only if it is still the cached
+    // entry; a concurrent request may have replaced it) and try once more against a freshly
+    // discovered node.
+    evictNode(discoveryChainId, node)
     let fresh: NodeTarget
     try {
       fresh = await discoverBestNode(nodeClient, discoveryChainId)
@@ -434,7 +445,12 @@ export function registerIndexingQueryTools({ server, nodeClient }: Params): void
           .number()
           .int()
           .positive()
-          .describe('Chain id used to auto-discover an indexing node (required).'),
+          .optional()
+          .describe(
+            'Chain id used only to auto-discover an indexing node. Required when no ' +
+              'nodeId/multiaddress is given; the orders filter is account-scoped (consumer/payer), ' +
+              'not chain-scoped, so an explicit node target does not need it.'
+          ),
         consumer: z
           .string()
           .optional()
@@ -473,10 +489,16 @@ export function registerIndexingQueryTools({ server, nodeClient }: Params): void
           size: str(size),
           query
         })
+        if (chainId === undefined && !nodeId && !(multiaddress && multiaddress.length)) {
+          throw new Error(
+            'No node target and no chainId to discover one: pass nodeId/multiaddress, or chainId ' +
+              '(the orders filter is account-scoped, so there is no chain filter to fall back on).'
+          )
+        }
         const result = await runQuery(
           nodeClient,
           { nodeId, multiaddress },
-          chainId,
+          chainId as number,
           (node) => nodeClient.queryOrders(node, request, timeoutMs(timeout))
         )
         return commandResultPayload('queryOrders', boundQueryResult(result))
