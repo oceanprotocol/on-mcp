@@ -236,7 +236,10 @@ export function parseNodeTarget(
 }
 
 export function timeoutMs(timeoutSeconds: number | undefined): number {
-  return (timeoutSeconds ?? 10) * 1000
+  // Clamp to a sane positive value. A 0 (or negative) timeout would make `AbortSignal.timeout`
+  // abort on the next tick (or throw), turning every P2P round-trip into an instant failure — and
+  // for the auto-discovering query tools, into a wasteful evict + rediscover + retry cycle.
+  return (timeoutSeconds && timeoutSeconds > 0 ? timeoutSeconds : 10) * 1000
 }
 
 export function resolveAuth(

@@ -22,7 +22,16 @@ import {
   type ServiceStartParams,
   type ServiceTemplatePublic,
   type SignerOrAuthTokenOrSignature,
-  type StorageObject
+  type StorageObject,
+  type AssetsQuery,
+  type OrdersQuery,
+  type TagsQuery,
+  type OwnersQuery,
+  type StatsQuery,
+  type EscrowEventsQuery,
+  type AccessListsQuery,
+  type QueryResult,
+  type FindIndexingProvidersResult
 } from '@oceanprotocol/lib'
 import type { Multiaddr } from '@multiformats/multiaddr'
 import type { Signer } from 'ethers'
@@ -861,6 +870,149 @@ export class NodeClient {
     } catch (error) {
       const message = error instanceof Error ? error.message : `${error}`
       throw new Error(`findComputeProviders failed: ${message}`)
+    }
+  }
+
+  /**
+   * DHT discovery of nodes that index a given chain (`ProviderInstance.findIndexingProviders`).
+   * Returns a typed result even when nothing matched — "no node indexes this chain" is a normal
+   * outcome, never a thrown error. Each confirmed `providers[i].node` is directly usable as the
+   * `node` target of the query* methods below. Needs the SDK's libp2p node (setupP2P).
+   */
+  async findIndexingNodes(
+    chainId: number,
+    timeout: number
+  ): Promise<FindIndexingProvidersResult> {
+    try {
+      return await ProviderInstance.findIndexingProviders({
+        chainId,
+        signal: AbortSignal.timeout(timeout)
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`findIndexingProviders failed: ${message}`)
+    }
+  }
+
+  /** Query assets (DDOs) on a node (`ProviderInstance.queryAssets`). */
+  async queryAssets(
+    node: NodeP2P,
+    request: AssetsQuery,
+    timeout: number
+  ): Promise<QueryResult> {
+    try {
+      return await ProviderInstance.queryAssets(
+        node,
+        request,
+        AbortSignal.timeout(timeout)
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`queryAssets failed: ${message}`)
+    }
+  }
+
+  /** Query orders on a node (`ProviderInstance.queryOrders`). */
+  async queryOrders(
+    node: NodeP2P,
+    request: OrdersQuery,
+    timeout: number
+  ): Promise<QueryResult> {
+    try {
+      return await ProviderInstance.queryOrders(
+        node,
+        request,
+        AbortSignal.timeout(timeout)
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`queryOrders failed: ${message}`)
+    }
+  }
+
+  /** Query the top tags on a node (`ProviderInstance.queryTags`). */
+  async queryTags(
+    node: NodeP2P,
+    request: TagsQuery,
+    timeout: number
+  ): Promise<QueryResult> {
+    try {
+      return await ProviderInstance.queryTags(node, request, AbortSignal.timeout(timeout))
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`queryTags failed: ${message}`)
+    }
+  }
+
+  /** Query the top owners/publishers on a node (`ProviderInstance.queryOwners`). */
+  async queryOwners(
+    node: NodeP2P,
+    request: OwnersQuery,
+    timeout: number
+  ): Promise<QueryResult> {
+    try {
+      return await ProviderInstance.queryOwners(
+        node,
+        request,
+        AbortSignal.timeout(timeout)
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`queryOwners failed: ${message}`)
+    }
+  }
+
+  /** Query per-chain asset/order stats on a node (`ProviderInstance.queryStats`). */
+  async queryStats(
+    node: NodeP2P,
+    request: StatsQuery,
+    timeout: number
+  ): Promise<QueryResult> {
+    try {
+      return await ProviderInstance.queryStats(
+        node,
+        request,
+        AbortSignal.timeout(timeout)
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`queryStats failed: ${message}`)
+    }
+  }
+
+  /** Query escrow events on a node (`ProviderInstance.queryEscrowEvents`). Unauthenticated. */
+  async queryEscrowEvents(
+    node: NodeP2P,
+    request: EscrowEventsQuery,
+    timeout: number
+  ): Promise<QueryResult> {
+    try {
+      return await ProviderInstance.queryEscrowEvents(
+        node,
+        request,
+        AbortSignal.timeout(timeout)
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`queryEscrowEvents failed: ${message}`)
+    }
+  }
+
+  /** Query access-list contracts on a node (`ProviderInstance.queryAccessLists`). Unauthenticated. */
+  async queryAccessLists(
+    node: NodeP2P,
+    request: AccessListsQuery,
+    timeout: number
+  ): Promise<QueryResult> {
+    try {
+      return await ProviderInstance.queryAccessLists(
+        node,
+        request,
+        AbortSignal.timeout(timeout)
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`queryAccessLists failed: ${message}`)
     }
   }
 
