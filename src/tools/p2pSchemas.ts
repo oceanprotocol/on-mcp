@@ -179,9 +179,11 @@ export const nodeTargetSchema = {
     ),
   timeout: z
     .number()
+    .positive()
     .optional()
     .describe(
-      'Max wait in **seconds** for the P2P round-trip (converted to AbortSignal.timeout). Default: 10.'
+      'Max wait in **seconds** for the P2P round-trip (converted to AbortSignal.timeout). ' +
+        'Must be positive. Default: 10.'
     )
 }
 

@@ -48,8 +48,11 @@ const MAX_RESULT_BYTES = 1_000_000
  * raw-`query` path, which bypasses the Zod `size` cap) and, if the serialized page is still over
  * MAX_RESULT_BYTES, shrinks it further — down to and including zero rows, so a *single* oversized
  * row (or the one row left after halving) cannot be serialized unbounded into the model's context.
- * `totalResults` is preserved and a `truncated` marker is added when anything was dropped. A
- * non-envelope value is returned unchanged.
+ * The ceiling is on the whole response, not just `results`: the lib does not enforce the
+ * `{ results, totalResults }` shape at runtime, so a node can attach large extra top-level keys. If
+ * the full envelope still exceeds the ceiling after row shrinking, every non-result key except
+ * `totalResults` is dropped. `totalResults` is preserved and a `truncated` marker is added when
+ * anything was dropped — rows *or* extra keys. A non-envelope value is returned unchanged.
  */
 export function boundQueryResult(result: unknown): unknown {
   if (
@@ -78,12 +81,24 @@ export function boundQueryResult(result: unknown): unknown {
         results.length === 1 ? [] : results.slice(0, Math.ceil(results.length / 2))
       truncated = true
     }
+    // Now bound the *whole* envelope. Extra top-level keys (e.g. a large `debug` blob) are not
+    // caught by the row loop above; if they push the serialized response over the ceiling, keep
+    // only `totalResults` and the (already row-bounded) `results`.
+    const envelopeFits =
+      Buffer.byteLength(JSON.stringify({ ...envelope, results })) <= MAX_RESULT_BYTES
+    if (!truncated && envelopeFits) return result
+    return {
+      ...(envelopeFits ? envelope : { totalResults: envelope.totalResults }),
+      results,
+      truncated: true,
+      returnedResults: results.length
+    }
   } catch {
     // Unserializable here would be surprising for a node's JSON envelope; the count cap still holds.
+    return truncated
+      ? { ...envelope, results, truncated: true, returnedResults: results.length }
+      : result
   }
-  return truncated
-    ? { ...envelope, results, truncated: true, returnedResults: results.length }
-    : result
 }
 
 // The auto-discovered best node is cached per chain for 10 minutes so a run of query* calls

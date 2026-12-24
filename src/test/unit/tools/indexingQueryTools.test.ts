@@ -408,6 +408,39 @@ describe('boundQueryResult (pure)', () => {
     expect(Buffer.byteLength(JSON.stringify(out.results))).to.be.at.most(1_000_000)
   })
 
+  it('bounds the whole envelope, dropping an oversized extra top-level key', () => {
+    // Small rows (so the row loop never fires) but a huge extra key the lib does not strip: the
+    // whole serialized response would blow the ceiling, so the extra key must be dropped while
+    // totalResults and every row are kept.
+    const r = {
+      results: [{ a: 1 }, { b: 2 }],
+      totalResults: 2,
+      debug: 'x'.repeat(2_000_000)
+    }
+    const out = boundQueryResult(r) as {
+      results: unknown[]
+      totalResults: number
+      truncated: boolean
+      returnedResults: number
+      debug?: string
+    }
+    expect(
+      out.results.length,
+      'all rows kept — only the extra key was oversized'
+    ).to.equal(2)
+    expect(out.debug, 'the oversized extra key is dropped').to.equal(undefined)
+    expect(out.truncated).to.equal(true)
+    expect(out.returnedResults).to.equal(2)
+    expect(out.totalResults, 'the real total is preserved').to.equal(2)
+    expect(Buffer.byteLength(JSON.stringify(out))).to.be.at.most(1_000_000)
+  })
+
+  it('keeps extra top-level keys when the whole envelope fits', () => {
+    // A small envelope with extra keys is passed through unchanged (no spurious truncation marker).
+    const r = { results: [{ a: 1 }], totalResults: 1, note: 'ok' }
+    expect(boundQueryResult(r)).to.equal(r)
+  })
+
   it('returns a non-envelope value untouched', () => {
     expect(boundQueryResult(null)).to.equal(null)
     expect(boundQueryResult({ foo: 1 })).to.deep.equal({ foo: 1 })
