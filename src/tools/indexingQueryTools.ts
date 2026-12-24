@@ -44,15 +44,19 @@ const MAX_RESULT_BYTES = 1_000_000
 
 /**
  * Defend against a node that ignores the requested page `size` and returns an oversized payload.
- * Caps the `results` array to MAX_PAGE_SIZE (the documented hard max — this also enforces it on the
- * raw-`query` path, which bypasses the Zod `size` cap) and, if the serialized page is still over
- * MAX_RESULT_BYTES, shrinks it further — down to and including zero rows, so a *single* oversized
- * row (or the one row left after halving) cannot be serialized unbounded into the model's context.
- * The ceiling is on the whole response, not just `results`: the lib does not enforce the
- * `{ results, totalResults }` shape at runtime, so a node can attach large extra top-level keys. If
- * the full envelope still exceeds the ceiling after row shrinking, every non-result key except
- * `totalResults` is dropped. `totalResults` is preserved and a `truncated` marker is added when
- * anything was dropped — rows *or* extra keys. A non-envelope value is returned unchanged.
+ *
+ * Two caps apply. The page-size cap limits `results` to MAX_PAGE_SIZE items (the documented hard
+ * max — enforced even on the raw-`query` path, which bypasses the Zod `size` cap). The byte cap
+ * bounds the *whole serialized response* (not just `results`) to MAX_RESULT_BYTES: the lib does not
+ * enforce the `{ results, totalResults }` shape at runtime, so a node could attach large extra
+ * top-level keys, or even send an oversized value as `totalResults` itself.
+ *
+ * A response already within both caps is returned unchanged. Otherwise a minimal bounded response
+ * is rebuilt — `{ results, totalResults?, truncated, returnedResults }` — dropping every other
+ * top-level key, keeping `totalResults` only when it is a safe integer, and removing rows (down to
+ * and including zero) until that exact object — markers included — fits under the byte cap. The
+ * `truncated` marker is present only on the rebuilt path, where something was genuinely dropped.
+ * A non-envelope value is returned unchanged.
  */
 export function boundQueryResult(result: unknown): unknown {
   if (
@@ -63,42 +67,47 @@ export function boundQueryResult(result: unknown): unknown {
     return result
   }
   const envelope = result as { results: unknown[]; totalResults?: number }
-  let { results } = envelope
-  let truncated = false
-  if (results.length > MAX_PAGE_SIZE) {
-    results = results.slice(0, MAX_PAGE_SIZE)
-    truncated = true
+  const pageCapped = envelope.results.length > MAX_PAGE_SIZE
+  let results = pageCapped ? envelope.results.slice(0, MAX_PAGE_SIZE) : envelope.results
+
+  // Pass through untouched only when BOTH caps already hold: within the page-size count cap, and the
+  // whole serialized response within the byte ceiling. (The page cap always applies, even to a
+  // byte-small response, so it is checked first and skips this fast path.)
+  if (!pageCapped) {
+    try {
+      if (Buffer.byteLength(JSON.stringify(result)) <= MAX_RESULT_BYTES) return result
+    } catch {
+      // Unserializable as-is: fall through and rebuild a minimal bounded response.
+    }
   }
+
+  // Rebuild a bounded response. Keep `totalResults` only when it is a safe integer — a node could
+  // otherwise smuggle an oversized value through this field — and drop every other top-level key.
+  // We measure the *object actually returned* (its `truncated`/`returnedResults` markers included),
+  // shrinking rows down to zero until that object fits, so the marker overhead can never push it
+  // back over the ceiling.
+  const safeTotal = Number.isSafeInteger(envelope.totalResults)
+  const build = (rows: unknown[]) => ({
+    ...(safeTotal ? { totalResults: envelope.totalResults } : {}),
+    results: rows,
+    truncated: true,
+    returnedResults: rows.length
+  })
   try {
     while (
       results.length > 0 &&
-      Buffer.byteLength(JSON.stringify(results)) > MAX_RESULT_BYTES
+      Buffer.byteLength(JSON.stringify(build(results))) > MAX_RESULT_BYTES
     ) {
-      // Halve the page until it fits; when a single row still exceeds the ceiling, drop it entirely
-      // (to zero rows) rather than return it unbounded. `totalResults` below still reports the real
-      // count, and `truncated` tells the caller rows were removed.
+      // Halve the page until it fits; when a single row still exceeds the ceiling, drop it entirely.
       results =
         results.length === 1 ? [] : results.slice(0, Math.ceil(results.length / 2))
-      truncated = true
-    }
-    // Now bound the *whole* envelope. Extra top-level keys (e.g. a large `debug` blob) are not
-    // caught by the row loop above; if they push the serialized response over the ceiling, keep
-    // only `totalResults` and the (already row-bounded) `results`.
-    const envelopeFits =
-      Buffer.byteLength(JSON.stringify({ ...envelope, results })) <= MAX_RESULT_BYTES
-    if (!truncated && envelopeFits) return result
-    return {
-      ...(envelopeFits ? envelope : { totalResults: envelope.totalResults }),
-      results,
-      truncated: true,
-      returnedResults: results.length
     }
   } catch {
-    // Unserializable here would be surprising for a node's JSON envelope; the count cap still holds.
-    return truncated
-      ? { ...envelope, results, truncated: true, returnedResults: results.length }
-      : result
+    // A row that will not serialize here would also break the final serializer; drop all rows so the
+    // bounded, marker-only response still goes out.
+    results = []
   }
+  return build(results)
 }
 
 // The auto-discovered best node is cached per chain for 10 minutes so a run of query* calls

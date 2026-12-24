@@ -441,6 +441,37 @@ describe('boundQueryResult (pure)', () => {
     expect(boundQueryResult(r)).to.equal(r)
   })
 
+  it('bounds the *returned object* (markers included), never just its results', () => {
+    // 100 rows just over the byte ceiling: within the page cap, so only the byte cap bites. The
+    // whole returned object — truncated/returnedResults markers and all — must fit, so the marker
+    // overhead can never nudge it back over the limit.
+    const row = { blob: 'x'.repeat(10_010) } // 100 * ~10 KB ≈ 1.001 MB > 1 MB
+    const r = {
+      results: Array.from({ length: 100 }, () => ({ ...row })),
+      totalResults: 100
+    }
+    const out = boundQueryResult(r) as { results: unknown[]; truncated: boolean }
+    expect(out.truncated).to.equal(true)
+    expect(Buffer.byteLength(JSON.stringify(out))).to.be.at.most(1_000_000)
+  })
+
+  it('drops an oversized non-integer totalResults rather than smuggle it through', () => {
+    // The lib does not enforce `totalResults: number`; a node could put a huge value there. Even
+    // with zero rows the response must stay bounded, so a non-safe-integer total is dropped.
+    const r = { results: [] as unknown[], totalResults: 'x'.repeat(2_000_000) }
+    const out = boundQueryResult(r) as {
+      results: unknown[]
+      totalResults?: unknown
+      truncated: boolean
+    }
+    expect(out.results.length).to.equal(0)
+    expect(out.truncated).to.equal(true)
+    expect(out.totalResults, 'the oversized non-integer total is dropped').to.equal(
+      undefined
+    )
+    expect(Buffer.byteLength(JSON.stringify(out))).to.be.at.most(1_000_000)
+  })
+
   it('returns a non-envelope value untouched', () => {
     expect(boundQueryResult(null)).to.equal(null)
     expect(boundQueryResult({ foo: 1 })).to.deep.equal({ foo: 1 })
