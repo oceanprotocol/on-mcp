@@ -455,6 +455,26 @@ describe('boundQueryResult (pure)', () => {
     expect(Buffer.byteLength(JSON.stringify(out))).to.be.at.most(1_000_000)
   })
 
+  it('sizes the rebuilt object with its markers at the byte ceiling', () => {
+    // The test above has ~0.5 MB of slack after one halving, so the few marker bytes are invisible
+    // to it — it cannot tell whether the loop measures the object with its markers or just the rows.
+    // This fixture pins that down. 101 rows trip the page cap, so exactly 100 rows enter the rebuild
+    // loop. Those 100 rows serialize to 999,981 bytes WITHOUT the markers (under the ceiling) and
+    // 1,000,020 WITH them (over it). Correct code measures the object it returns — markers included —
+    // so it halves to 50 rows; a regression that sized only the rows (or a marker-less envelope)
+    // would keep all 100 and blow the ceiling, failing the byte assertion below.
+    const r = {
+      results: Array.from({ length: 101 }, (_, i) => ({
+        blob: 'x'.repeat(i < 51 ? 9_987 : 9_988)
+      })),
+      totalResults: 101
+    }
+    const out = boundQueryResult(r) as { results: unknown[]; truncated: boolean }
+    expect(out.truncated).to.equal(true)
+    expect(out.results.length).to.be.lessThan(100)
+    expect(Buffer.byteLength(JSON.stringify(out))).to.be.at.most(1_000_000)
+  })
+
   it('drops an oversized non-integer totalResults rather than smuggle it through', () => {
     // The lib does not enforce `totalResults: number`; a node could put a huge value there. Even
     // with zero rows the response must stay bounded, so a non-safe-integer total is dropped.
