@@ -779,6 +779,80 @@ describe('registerServiceTools', () => {
       expect(body.result.metadataChanged).to.equal(true)
     })
 
+    it('forwards `wipeCache` on its own (REUSE + wipeCache only still sends a body)', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        wipeCache: true
+      })
+      // wipeCache alone must still send a body (so the node wipes), and must NOT flip to RESPEC.
+      expect(restart.firstCallArgs()[4]).to.deep.equal({ wipeCache: true })
+      const body = parse(result) as {
+        result: { mode: string; cacheWipeRequested: boolean }
+      }
+      expect(body.result.mode).to.equal('REUSE')
+      expect(body.result.cacheWipeRequested).to.equal(true)
+    })
+
+    it('merges `wipeCache` with a RESPEC body and reports mode RESPEC', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        image: 'myrepo/algo',
+        wipeCache: true
+      })
+      expect(restart.firstCallArgs()[4]).to.deep.equal({
+        image: 'myrepo/algo',
+        wipeCache: true
+      })
+      const body = parse(result) as {
+        result: { mode: string; cacheWipeRequested: boolean }
+      }
+      expect(body.result.mode).to.equal('RESPEC')
+      expect(body.result.cacheWipeRequested).to.equal(true)
+    })
+
+    it('omits `wipeCache` when not supplied (bare bounce stays a no-arg REUSE)', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1'
+      })
+      // No wipeCache → no body at all, and cacheWipeRequested reports false.
+      expect(restart.firstCallArgs()[4]).to.equal(undefined)
+      const body = parse(result) as { result: { cacheWipeRequested: boolean } }
+      expect(body.result.cacheWipeRequested).to.equal(false)
+    })
+
+    it('does not let `wipeCache` rescue a RESPEC-guard rejection (dockerCmd without image)', async () => {
+      const nodeClient = new NodeClient()
+      const restart = stub(nodeClient, 'serviceRestart', resolves(restartedJob))
+      const handlers = registerAndCollect(nodeClient)
+      const result = await handlers.get('serviceRestart')!({
+        nodeId: NODE_ID,
+        authToken: fakeAuthToken(),
+        serviceId: 'svc-1',
+        dockerCmd: ['--flag'],
+        wipeCache: true
+      })
+      // dockerCmd without image is a RESPEC missing its mandatory image: must be rejected
+      // locally, and wipeCache must NOT turn it into an accepted call.
+      expect(result.isError).to.equal(true)
+      expect(result.content[0].text).to.contain('RESPEC')
+      expect(restart.called).to.equal(false)
+    })
+
     it('rejects a `ports` entry with containerPort < 1024 on restart', async () => {
       const nodeClient = new NodeClient()
       const restart = stub(nodeClient, 'serviceRestart')

@@ -174,6 +174,17 @@ tokens or credentials in \`metadata\`** — it is strictly more exposed than \`u
 on \`serviceRestart\` it is **independent of REUSE/RESPEC**: supplying it **replaces** the stored
 metadata, omitting it keeps the current, and it never forces RESPEC.
 
+### wipeCache: restart with a fresh cache volume
+
+\`wipeCache\` (the *service cache volume* — the on-disk cache the service keeps between restarts, e.g. a
+model or download cache) is, like \`ports\`/\`metadata\`, **independent of REUSE/RESPEC** on \`serviceRestart\`:
+set \`wipeCache: true\` to delete that volume before the container is re-created, so the restart comes up
+with a fresh, empty cache; omit it to keep the current cache, and it never forces RESPEC. One exception:
+after a disk-quota (\`DiskQuotaExceeded\`) stop the node wipes the cache on restart **automatically**,
+regardless of this flag. The wipe is **irreversible** (the previous cache cannot be recovered) and the node
+applies it **asynchronously**, so the response reports \`cacheWipeRequested\` (intent), not a confirmed wipe.
+Only set it when the user explicitly wants a clean cache.
+
 ### Recommended flow
 
 1. \`findServiceNodes\` / \`findServiceEnvironments\` → a service-capable env with pricing and capacity
