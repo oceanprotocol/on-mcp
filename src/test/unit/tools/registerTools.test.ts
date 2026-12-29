@@ -1,4 +1,5 @@
 import { expect } from 'chai'
+import { z } from 'zod/v4'
 
 import { registerTools } from '../../../tools/registerTools.js'
 
@@ -179,6 +180,104 @@ describe('registerTools', () => {
       const description = configs.get('serviceStop')!.description as string
       expect(description).to.contain('does not save money')
       expect(description).to.contain('Expired')
+    })
+  })
+
+  describe('find_storage_providers tool', () => {
+    it('is registered with a title, description and the expected input schema', () => {
+      const { names, configs } = registerAll()
+      expect(names, 'find_storage_providers registered').to.include(
+        'find_storage_providers'
+      )
+      const config = configs.get('find_storage_providers')!
+      expect(config.title, 'title').to.be.a('string')
+      expect(config.description, 'description').to.be.a('string')
+      const schema = config.inputSchema as Record<string, unknown>
+      for (const field of ['size', 'free', 'chainId', 'token', 'timeout']) {
+        expect(schema, `schema.${field}`).to.have.property(field)
+      }
+      // Discovery is unauthenticated (no node target, no auth token).
+      expect(schema, 'no authToken').to.not.have.property('authToken')
+      expect(schema, 'no nodeId').to.not.have.property('nodeId')
+    })
+
+    // Register capturing both config and handler, with a stub nodeClient, so the handler's request
+    // mapping can be driven offline (no live DHT). Mirrors the harness `registerAll` but keeps the
+    // handler callback.
+    function registerCapturing(nodeClient: Record<string, unknown>) {
+      const configs = new Map<string, { inputSchema?: Record<string, z.ZodTypeAny> }>()
+      const handlers = new Map<string, (args: never) => Promise<{ isError?: boolean }>>()
+      const server = {
+        registerTool(name: string, config: never, handler: never) {
+          configs.set(name, config)
+          handlers.set(name, handler)
+        }
+      }
+      registerTools({
+        server: server as never,
+        nodeClient: nodeClient as never,
+        incentivesClient: {} as never,
+        evmRegistry: {} as never,
+        docsIndex: []
+      })
+      return { configs, handlers }
+    }
+
+    it('enforces a positive-integer size and chainId in its schema', () => {
+      const shape = registerCapturing({}).configs.get(
+        'find_storage_providers'
+      )!.inputSchema!
+      const schema = z.object(shape)
+      expect(schema.safeParse({ size: 1 }).success, 'size 1 ok').to.equal(true)
+      for (const bad of [
+        { size: 0 },
+        { size: -1 },
+        { size: 1.5 },
+        { size: 1, chainId: 0 },
+        { size: 1, chainId: -5 }
+      ]) {
+        expect(schema.safeParse(bad).success, JSON.stringify(bad)).to.equal(false)
+      }
+    })
+
+    it('maps args to the findStorageProviders request (paid and free)', async () => {
+      const calls: Array<{ req: unknown }> = []
+      const { handlers } = registerCapturing({
+        findStorageProviders: (req: unknown) => {
+          calls.push({ req })
+          return Promise.resolve({
+            providers: [] as unknown[],
+            providerIds: [] as unknown[]
+          })
+        }
+      })
+      const handler = handlers.get('find_storage_providers')!
+
+      const res = await handler({ size: 5 } as never)
+      expect(res.isError).to.not.equal(true)
+      expect(calls[0].req).to.deep.equal({
+        sizeGB: 5,
+        free: false,
+        chainId: undefined,
+        token: undefined
+      })
+
+      calls.length = 0
+      await handler({ size: 10, free: true, chainId: 8453, token: '0xT' } as never)
+      expect(calls[0].req).to.deep.equal({
+        sizeGB: 10,
+        free: true,
+        chainId: 8453,
+        token: '0xT'
+      })
+    })
+
+    it('wraps a thrown error as an isError result (never throws out of the handler)', async () => {
+      const { handlers } = registerCapturing({
+        findStorageProviders: () => Promise.reject(new Error('boom'))
+      })
+      const res = await handlers.get('find_storage_providers')!({ size: 5 } as never)
+      expect(res.isError).to.equal(true)
     })
   })
 })

@@ -42,6 +42,7 @@ const EXPLICIT: Record<string, ToolCategory> = {
   mcp_server_peers: 'p2p',
   node_status: 'p2p',
   find_compute_providers: 'p2p',
+  find_storage_providers: 'p2p',
   find_provider: 'p2p',
   is_valid_provider: 'p2p',
   resolve_peer_multiaddr: 'p2p',

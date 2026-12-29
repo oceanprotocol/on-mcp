@@ -190,7 +190,7 @@ export const findProviderInputSchema = {
   content: z
     .string()
     .describe(
-      'Exact UTF-8 key for DHT lookup (SHA-256 → CID) — e.g. a DID or other advertised string. For compute (C2D) capacity discovery use the dedicated **find_compute_providers** tool instead (typed resource search with verification), not a hand-built key here.'
+      'Exact UTF-8 key for DHT lookup (SHA-256 → CID) — e.g. a DID or other advertised string. For compute (C2D) capacity discovery use the dedicated **find_compute_providers** tool, and for persistent-storage discovery use **find_storage_providers** (both are typed searches with verification), instead of hand-building a key here.'
     ),
   timeout: nodeTargetSchema.timeout
 }

@@ -12,6 +12,8 @@ import {
   type dockerRegistryAuth,
   type FindComputeProvidersRequest,
   type FindComputeProvidersResult,
+  type FindStorageProvidersRequest,
+  type FindStorageProvidersResult,
   type NodeMetricsSnapshot,
   type NodeMetricsHistoryResult,
   type PersistentStorageCreateBucketRequest,
@@ -932,6 +934,34 @@ export class NodeClient {
     } catch (error) {
       const message = error instanceof Error ? error.message : `${error}`
       throw new Error(`findComputeProviders failed: ${message}`)
+    }
+  }
+
+  /**
+   * Typed persistent-storage-provider discovery over the DHT
+   * (`ProviderInstance.findStorageProviders`). Unlike `findComputeProviders`, this SDK call takes
+   * no node argument — its DHT walk uses the SDK's own libp2p node — so we only assert P2P is set
+   * up (a clear error instead of a bare TypeError if `setupP2P` has not run). A paid search finds
+   * nodes selling a pack big enough (optionally narrowed to `chainId` + `token`); `free` finds
+   * free-tier storage. Candidates are verified by the SDK against their live status before being
+   * returned, so a match reflects the node's real offering. Never throws on "nothing found".
+   */
+  async findStorageProviders(
+    request: Omit<FindStorageProvidersRequest, 'signal'>,
+    timeout: number
+  ): Promise<FindStorageProvidersResult> {
+    try {
+      const libp2pNode = getP2p().getLibp2pNode()
+      if (!libp2pNode) {
+        throw new Error('P2P node is not initialized (setupP2P must run first)')
+      }
+      return await ProviderInstance.findStorageProviders({
+        ...request,
+        signal: AbortSignal.timeout(timeout)
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${error}`
+      throw new Error(`findStorageProviders failed: ${message}`)
     }
   }
 
