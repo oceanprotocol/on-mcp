@@ -1350,7 +1350,19 @@ ${P2P_AUTH_SIGNING_POINTER}`,
         ...nodeTargetSchema,
         ...p2pAuthFieldSchemas,
         serviceId: serviceIdSchema,
-        ...serviceContainerSpecSchema
+        ...serviceContainerSpecSchema,
+        wipeCache: z
+          .boolean()
+          .optional()
+          .describe(
+            'Delete the service cache volume before re-creating the container, so the restart ' +
+              'comes up with a fresh (empty) cache. Independent of REUSE/RESPEC (like ports/metadata — ' +
+              'it does not force a rebuild); omit = keep the current cache, EXCEPT after a disk-quota ' +
+              '(DiskQuotaExceeded) stop, where the node wipes the cache on restart automatically ' +
+              'regardless of this flag. The wipe is IRREVERSIBLE (the previous cache cannot be ' +
+              'recovered) and is applied by the node asynchronously — this tool reports ' +
+              '`cacheWipeRequested`, not a confirmed wipe. Only set it when the user explicitly wants a clean cache.'
+          )
       }
     },
     async (args) => {
@@ -1416,6 +1428,10 @@ ${P2P_AUTH_SIGNING_POINTER}`,
         // RESPEC is decided ONLY by the image/spec set above. `ports` and `metadata` are
         // independent of REUSE/RESPEC (PR #2222 contract): each replaces-when-supplied and must
         // NOT force RESPEC. Build the respec body first, then attach the independent fields.
+        // `wipeCache` is on ocean.js's `ServiceRestartParams` since 11.3.0-next.2; the lib
+        // forwards it to the node, which deletes the cache volume on restart when true. The
+        // node applies it asynchronously and never echoes it back, so we report
+        // `cacheWipeRequested` (intent), never a completed wipe.
         const params: ServiceRestartParams = respec
           ? (Object.fromEntries(
               Object.entries(containerParams).filter(([, v]) => v !== undefined)
@@ -1424,8 +1440,11 @@ ${P2P_AUTH_SIGNING_POINTER}`,
         // Tri-state: an explicit `[]` is forwarded (replace-with-none), an omitted value is not.
         if (args.ports !== undefined) params.ports = args.ports
         if (args.metadata !== undefined) params.metadata = args.metadata
+        // Independent of REUSE/RESPEC (like ports/metadata): a bare bounce with only
+        // wipeCache still sends a body so the node wipes the cache. Omit = keep cache.
+        if (args.wipeCache !== undefined) params.wipeCache = args.wipeCache
 
-        // A pure port/metadata change (REUSE + ports/metadata) must still send a params object, so
+        // A pure port/metadata/wipeCache change (REUSE + those) must still send a params object, so
         // pass `params` whenever it is non-empty; a bare bounce (empty object) stays a true no-arg REUSE.
         const hasBody = Object.keys(params).length > 0
         const result = await nodeClient.serviceRestart(
@@ -1441,6 +1460,10 @@ ${P2P_AUTH_SIGNING_POINTER}`,
           mode: respec ? 'RESPEC' : 'REUSE',
           portsChanged: args.ports !== undefined,
           metadataChanged: args.metadata !== undefined,
+          // Intent, not an observed fact: the node applies the wipe asynchronously (and
+          // never echoes it back), and the current ocean.js release drops the field, so we
+          // must not claim the cache *was* wiped — only that a wipe was requested.
+          cacheWipeRequested: args.wipeCache === true,
           services: (result ?? []).map(decorateServiceJob),
           userDataKeys: describeUserDataKeys(args.userData),
           ...(userDataCheck.warnings.length
