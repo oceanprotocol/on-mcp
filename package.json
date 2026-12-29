@@ -46,7 +46,7 @@
     "@opentelemetry/instrumentation-http": "^0.302.0",
     "@opentelemetry/instrumentation-runtime-node": "^0.38.0",
     "@opentelemetry/resources": "^3.1.1",
-    "@opentelemetry/sdk-metrics": "^3.1.1",
+    "@opentelemetry/sdk-metrics": "^3.2.0",
     "@opentelemetry/sdk-node": "^0.301.2",
     "@opentelemetry/semantic-conventions": "^1.45.0",
     "ethers": "^6.16.0",
