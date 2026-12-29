@@ -453,6 +453,62 @@ Provide **free** (true = free tier, false = paid) and one or more **resources** 
   )
 
   server.registerTool(
+    'find_storage_providers',
+    {
+      title: 'Find persistent-storage providers by size',
+      description: `Typed persistent-storage-provider discovery over the DHT (\`ProviderInstance.findStorageProviders\`). Pass the **size** you need in GB — no hand-built search string, no bucket math.
+
+Set **free** (true = free-tier storage; false/omitted = paid). For a **paid** search you may narrow by payment token with **chainId** + **token** (give both or neither; omit for any token/chain). A **free** search ignores chainId/token.
+
+**How it works:** the size is looked up against power-of-two buckets on the DHT (rounded down, so a hit is a prefilter); a free search also looks up a bare "free storage" marker so an unlimited free node is found. Every surviving candidate is then **verified** against its live \`status.persistentStorage\` before being returned, so the returned packs / free size are real.
+
+**Result:** \`{ providers: [{ node, paid, packs: [{ id, sizeGB, durationDays, price, chainId, feeToken, accessList? }], freeSizeGB? }], providerIds: [...], partial?, error? }\`. A paid match lists the qualifying packs (buy one with \`createPersistentStorageBucket\`); a free-mode match carries \`freeSizeGB\` (absent = unlimited). "Nothing found" is a normal result, never an error — \`providerIds\` shows who announced before verification. \`partial\` marks a DHT walk that failed or a confirmation pass that was aborted (e.g. a timeout). A candidate whose status read fails is dropped without \`partial\`, so an empty \`providers\` with a non-empty \`providerIds\` means announced but not confirmed; check \`providerIds\` before treating the search as complete.
+
+**Requires the fleet to run an ocean-node version that advertises storage capabilities.** Access-list-gated packs are returned (with \`accessList\`) and still enforced by the node on purchase.`,
+      inputSchema: {
+        size: z
+          .number()
+          .int()
+          .positive()
+          .describe('Storage size needed, in GB (positive integer).'),
+        free: z
+          .boolean()
+          .optional()
+          .describe('true = free-tier storage; false/omitted = paid.'),
+        chainId: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe('Paid search only: payment chain id (give together with token).'),
+        token: z
+          .string()
+          .optional()
+          .describe(
+            'Paid search only: payment-token address (give together with chainId).'
+          ),
+        timeout: nodeTargetSchema.timeout
+      }
+    },
+    async (args) => {
+      try {
+        const result = await nodeClient.findStorageProviders(
+          {
+            sizeGB: args.size,
+            free: args.free ?? false,
+            chainId: args.chainId,
+            token: args.token
+          },
+          timeoutMs(args.timeout)
+        )
+        return commandResultPayload('find_storage_providers', result)
+      } catch (error) {
+        return { ...textContent(stringifyError(error)), isError: true }
+      }
+    }
+  )
+
+  server.registerTool(
     'find_provider',
     {
       title: 'Find provider for specific string',
