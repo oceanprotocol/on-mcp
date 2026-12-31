@@ -60,6 +60,23 @@ Status *names* come from this server's own label map, not a \`ServiceStatusNumbe
 lookup — the map is written for humans ("Image pull FAILED", not \`PullImageFailed\`) and does not
 degrade to \`undefined\` if the node emits a code a given ocean.js release lags on.
 
+### Readiness vs Running — \`40\` ≠ serving
+
+\`Running (40)\` only means the **container** started; a model server (vLLM / ComfyUI / llama.cpp)
+behind it can take minutes more to load and will \`connection-refuse\` or \`503\` until it does. On
+nodes that support it, \`serviceStatus\` jobs carry three extra fields that ride along on the same
+response:
+
+- **\`readiness\`** — \`{ state, engine, readySince?, ... }\`. \`state\` is \`ready\` (answered the
+  node's probe → safe to report endpoints), \`waiting\` (warming up — keep polling), \`failing\`
+  (was ready, stopped answering) or \`unknown\` (only an auth challenge seen). **Gate endpoint
+  reporting on \`readiness.state === 'ready'\`, not on \`status === 40\`.**
+- **\`imagePull\`** / **\`modelDownload\`** — byte/percent progress during image pulls and model
+  warm-up, so a long opaque wait becomes a progress bar you can narrate.
+
+These are passthrough from the node (no new protocol command). When absent, the node predates the
+feature — fall back to treating \`40\` as the report point.
+
 ### Money model — the part users get wrong
 
 The **entire window is paid up front**, and the resource reservation lasts the whole of it:

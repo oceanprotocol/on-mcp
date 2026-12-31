@@ -60,6 +60,7 @@ import {
   resolveServiceResources,
   resourceMinimumWarnings,
   resourceShortfallReason,
+  sanitizeListedServiceJob,
   templateToServiceStartArgs,
   type ResourceRequirement
 } from './serviceCost.js'
@@ -1069,7 +1070,7 @@ ${P2P_AUTH_SIGNING_POINTER}`,
           .boolean()
           .optional()
           .describe(
-            `Convenience: poll internally until Running or a terminal status, up to ${MAX_WAIT_FOR_RUNNING_SECONDS}s. Bounded on purpose — image pulls can take far longer than any MCP client timeout, so polling in the conversation remains the documented path.`
+            `Convenience: poll internally until Running or a terminal status, up to ${MAX_WAIT_FOR_RUNNING_SECONDS}s. Bounded on purpose — image pulls and model warm-up can take far longer than any MCP client timeout, so polling in the conversation remains the documented path. Note it settles on **container** status (\`40 Running\`), NOT on \`readiness.state\`: a service can return 40 while still warming up, so check \`readiness.state === 'ready'\` on the returned job before reporting endpoints.`
           ),
         waitTimeout: z
           .number()
@@ -1152,7 +1153,7 @@ ${P2P_AUTH_SIGNING_POINTER}`,
       title: 'Services: list services on a node (NODE-WIDE, not just yours)',
       description: `Lists services on the node (\`${PROTOCOL_COMMANDS.SERVICE_LIST}\`). Requires auth.
 
-🚩 **This is authenticated but NOT owner-scoped.** Any consumer identity sees **every owner's** services. **Do not present these as the user's own services** — use \`serviceStatus\` for that. Listings are sanitized: no \`userData\`, no \`dockerCmd\`/\`dockerEntrypoint\`, no Dockerfile.
+🚩 **This is authenticated but NOT owner-scoped.** Any consumer identity sees **every owner's** services. **Do not present these as the user's own services** — use \`serviceStatus\` for that. Listings are sanitized: no \`userData\`, no \`dockerCmd\`/\`dockerEntrypoint\`, no Dockerfile. \`readiness\` is also **owner-scoped**: a listing shows only \`state\`/\`engine\`/\`readySince\` and the \`imagePull\`/\`modelDownload\` totals — the owner-only subfields (\`lastCheckedAt\`, \`consecutiveFailures\`, \`httpStatus\`, \`lastError\`, \`probedUrl\`, \`modelDownload.modelId\`) are stripped by the node and again defensively by this server, so don't promise the full readiness object here.
 
 With no filters the node returns only services **currently holding a resource reservation** — what actually counts against the shared pools. Pass \`includeAllStatuses\` or a specific \`status\` to see beyond that (e.g. \`75\` Expired). \`updatedSince\` is the **incremental-sync cursor**: it returns every status changed at/after that moment, so feed back the highest \`updatedAt\` you have seen.
 
@@ -1193,7 +1194,11 @@ ${P2P_AUTH_SIGNING_POINTER}`,
           scope: 'node-wide',
           ownerScoped: false,
           count: services.length,
-          services: services.map((job) => decorateServiceJob(job as never)),
+          // Node-wide listing: strip owner-only readiness/modelDownload subfields defensively
+          // (see sanitizeListedServiceJob) rather than trusting the node to have done so.
+          services: services.map((job) =>
+            sanitizeListedServiceJob(decorateServiceJob(job))
+          ),
           note:
             "These belong to ALL owners on this node, not just the caller — don't present them as " +
             "the user's own; use serviceStatus for an owner-scoped view. Each job carries a " +
