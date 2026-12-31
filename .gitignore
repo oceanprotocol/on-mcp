@@ -45,6 +45,11 @@ build/Release
 node_modules/
 jspm_packages/
 
+# ocean.js source checkout created by CI when ocean_js_branch is set
+# (see .github/workflows/ci.yml). Keeps it out of commits and, via
+# `eslint --ignore-path .gitignore`, out of the lint run.
+/ocean.js/
+
 # Snowpack dependency directory (https://snowpack.dev/)
 web_modules/
 

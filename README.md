@@ -144,7 +144,7 @@ Tools are defined in `src/tools/`. Names are stable identifiers for agents and c
 
 A service is a container the node keeps up for a pre-paid `duration`, exposing endpoints you connect to — not a job that runs to completion. The lifecycle differs from compute in ways that bite: **start is asynchronous** (poll `serviceStatus`), there is **no server-side quote** (`estimateServiceCost` is a client-side estimate; feed its `payment` object to `escrow_preflight`), the **resource reservation is held for the whole paid window** (stopping early neither refunds nor frees capacity), and `getServices` is **node-wide rather than owner-scoped**. Read `ocean://docs/service-on-demand` before using these.
 
-**Storage and downloads:** `createPersistentStorageBucket`, `getPersistentStorageBuckets`, `listPersistentStorageFiles`, `getPersistentStorageFileObject`, `deletePersistentStorageFile`, `upload_persistent_storage_file`, `get_download_fees`, `download_asset_file`
+**Storage and downloads:** `find_storage_providers`, `createPersistentStorageBucket`, `getPersistentStorageBuckets`, `listPersistentStorageFiles`, `getPersistentStorageFileObject`, `deletePersistentStorageFile`, `upload_persistent_storage_file`, `get_download_fees`, `download_asset_file`
 
 **Auth and crypto:** `create_auth_token`, `p2p_encrypt`
 

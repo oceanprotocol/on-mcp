@@ -190,7 +190,7 @@ export const findProviderInputSchema = {
   content: z
     .string()
     .describe(
-      'Exact UTF-8 key for DHT lookup (SHA-256 → CID) — e.g. a DID or other advertised string. For compute (C2D) capacity discovery use the dedicated **find_compute_providers** tool instead (typed resource search with verification), not a hand-built key here.'
+      'Exact UTF-8 key for DHT lookup (SHA-256 → CID) — e.g. a DID or other advertised string. For compute (C2D) capacity discovery use the dedicated **find_compute_providers** tool, and for persistent-storage discovery use **find_storage_providers** (both are typed searches with verification), instead of hand-building a key here.'
     ),
   timeout: nodeTargetSchema.timeout
 }
@@ -222,6 +222,52 @@ export const p2pAuthFieldSchemas = {
   completeSignature: completeSignatureSchema
     .optional()
     .describe('Pre-built signature object; omit authToken when using this.')
+}
+
+// Paid-storage pack selection, shared by initialize/pay and the paid create.
+export const packSelectionFieldSchemas = {
+  chainId: z.number().int().positive().describe('Payment chain id.'),
+  feeToken: z.string().describe('Payment token address (the pack group’s feeToken).'),
+  packId: z
+    .string()
+    .describe('Id of the pack to quote/buy (see listPersistentStoragePacks).'),
+  subsidyProviders: z
+    .array(z.string())
+    .optional()
+    .describe(
+      'Optional subsidy-provider addresses that may (partly) sponsor the escrow lock.'
+    )
+}
+
+// User-mounted persistent-storage buckets (ocean-node #1679), shared by computeStart /
+// freeComputeStart / serviceStart. Each is bind-mounted at /data/persistentStorage/<bucketId>/.
+export const bucketMountsFieldSchema = {
+  buckets: z
+    .array(
+      z.object({
+        bucketId: z.string().describe('Id of a persistent-storage bucket to mount.'),
+        mode: z
+          .enum(['ro', 'rw'])
+          .optional()
+          .describe(
+            "Mount mode; 'ro' (default) or 'rw' (needs write access + node support)."
+          )
+      })
+    )
+    .optional()
+    .describe(
+      'Persistent-storage buckets to mount into the container at /data/persistentStorage/<bucketId>/.'
+    )
+}
+
+// Escrow-gate controls for the paid bucket tools (parity with compute/service).
+export const escrowGateFieldSchemas = {
+  skipEscrowPreflight: z
+    .boolean()
+    .optional()
+    .describe(
+      'Skip the read-only escrow preflight gate and let the node enforce payment.'
+    )
 }
 
 export function parseNodeTarget(
