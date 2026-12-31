@@ -179,9 +179,11 @@ export const nodeTargetSchema = {
     ),
   timeout: z
     .number()
+    .positive()
     .optional()
     .describe(
-      'Max wait in **seconds** for the P2P round-trip (converted to AbortSignal.timeout). Default: 10.'
+      'Max wait in **seconds** for the P2P round-trip (converted to AbortSignal.timeout). ' +
+        'Must be positive. Default: 10.'
     )
 }
 
@@ -236,7 +238,19 @@ export function parseNodeTarget(
 }
 
 export function timeoutMs(timeoutSeconds: number | undefined): number {
-  return (timeoutSeconds ?? 10) * 1000
+  // Default only when the deadline is omitted. An *explicit* non-positive (or non-finite) deadline
+  // is rejected rather than silently coerced to the default: a 0/negative would make
+  // `AbortSignal.timeout` abort on the next tick, turning a P2P round-trip into an instant failure
+  // (and, for the auto-discovering query tools, a wasteful evict + rediscover + retry). Rejecting
+  // it here also keeps fail-closed behaviour for callers such as paid compute, where a bad explicit
+  // deadline must stop the request, not fall through to a 10 s attempt that starts remote work.
+  if (timeoutSeconds === undefined) return 10 * 1000
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+    throw new Error(
+      `Invalid timeout "${timeoutSeconds}": pass a positive number of seconds, or omit it for the 10s default.`
+    )
+  }
+  return timeoutSeconds * 1000
 }
 
 export function resolveAuth(

@@ -138,6 +138,8 @@ Tools are defined in `src/tools/`. Names are stable identifiers for agents and c
 
 **Node and DDO:** `node_status`, `getComputeEnvironments`, `resolveDdo`, `validateDdo`, `getNodeJobs`, `getNonce`, `getFileInfo`, `check_did_files`
 
+**Indexing discovery and queries:** `searchIndexingNodes` (find nodes indexing a chain over the DHT), then query that node — `queryAssets`, `queryOrders`, `queryTags`, `queryOwners`, `queryStats`, `queryEscrowEvents`, `queryAccessLists`. When no `nodeId`/`multiaddress` is given, an indexing node is auto-discovered for the chain (`queryOrders`/`queryEscrowEvents` require a `chainId` for this) and reused for 10 minutes. Pagination varies by tool: `queryAssets`, `queryOrders`, `queryEscrowEvents`, and `queryAccessLists` take `page`/`size` (default 25, max 100); `queryTags` and `queryOwners` take `size` only; `queryStats` returns small per-chain totals and takes neither.
+
 **Compute:** `initializeCompute`, `computeStart`, `freeComputeStart`, `computeStop`, `computeStatus`, `getComputeResult`, `get_compute_result_url`, `compute_streamable_logs`, `downloadNodeLogs`
 
 **Services (Service-on-Demand — long-running containers):** `findServiceEnvironments`, `findServiceNodes`, `getServiceTemplates`, `estimateServiceCost`, `serviceStart`, `serviceStatus`, `getServices`, `serviceExtend`, `serviceRestart`, `serviceStop`, `serviceLogs`

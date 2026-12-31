@@ -10,7 +10,7 @@
  * is exactly how the 11 Service-on-Demand tools would otherwise have slipped through.
  */
 export type ToolCategory =
-  'assets' | 'evm' | 'p2p' | 'incentives' | 'docs' | 'resources' | 'services'
+  'assets' | 'evm' | 'p2p' | 'incentives' | 'docs' | 'resources' | 'services' | 'query'
 
 const RULES: Array<{ pattern: RegExp; category: ToolCategory }> = [
   { pattern: /^incentives_/, category: 'incentives' },
@@ -18,7 +18,9 @@ const RULES: Array<{ pattern: RegExp; category: ToolCategory }> = [
   {
     pattern: /^(service|findService|getService|getServices|estimateService)/,
     category: 'services'
-  }
+  },
+  // DHT indexing discovery + the typed query* items (queryAssets, queryOrders, …).
+  { pattern: /^query/, category: 'query' }
 ]
 
 const EXPLICIT: Record<string, ToolCategory> = {
@@ -86,7 +88,10 @@ const EXPLICIT: Record<string, ToolCategory> = {
 
   // resources
   list_resources: 'resources',
-  get_resource: 'resources'
+  get_resource: 'resources',
+
+  // DHT indexing discovery (the query* items are matched by rule)
+  searchIndexingNodes: 'query'
 }
 
 /**

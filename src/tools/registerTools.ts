@@ -4,6 +4,7 @@ import { registerAssetTools } from './assets.js'
 import { registerDocsTools } from './registerDocsTools.js'
 import { registerEvmContractTools } from './evmContractTools.js'
 import { registerIncentivesTools } from './registerIncentivesTools.js'
+import { registerIndexingQueryTools } from './indexingQueryTools.js'
 import { registerP2pProviderTools } from './p2pProviderTools.js'
 import { registerResourceTools } from './resourcesTools.js'
 import { registerServiceTools } from './serviceTools.js'
@@ -21,6 +22,7 @@ export function registerTools({
   docsIndex
 }: RegisterToolsParams): void {
   registerP2pProviderTools({ server, nodeClient, evmRegistry })
+  registerIndexingQueryTools({ server, nodeClient })
   registerServiceTools({ server, nodeClient, evmRegistry })
   registerEvmContractTools({ server, evmRegistry })
   registerNodeSubsidyTools({ server, nodeClient, evmRegistry })
